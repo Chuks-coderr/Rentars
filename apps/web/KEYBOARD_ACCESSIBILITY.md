@@ -42,8 +42,18 @@
   step values or a numeric input companion.
 
 ## Testing
-Run the keyboard-accessibility test suite:
+
+Keyboard interaction behaviour is asserted in the Playwright accessibility
+suite (home-page focus order and visible-focus checks; login submit-button
+reachability and Enter activation):
+
 ```bash
 cd apps/web
-yarn test src/tests/keyboard-accessibility.test.tsx
+yarn build        # or `yarn dev` in another terminal
+CI=true PORT=3001 yarn playwright test e2e/accessibility.spec.ts --project=chromium
 ```
+
+Component-level keyboard suites (SearchAutocomplete, FilterSidebar,
+PropertyCard, BookingForm) are tracked as follow-up work in the gap list
+above and in `docs/A11Y_MANUAL_MATRIX.md` — they do not currently exist under
+`apps/web/src/tests/`, so do not cite them as evidence until added.

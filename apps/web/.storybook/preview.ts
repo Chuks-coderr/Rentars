@@ -199,7 +199,10 @@ const preview: Preview = {
       viewports: VIEWPORTS,
       defaultViewport: 'responsive',
     },
-    // a11y addon not installed — accessibility is validated via vitest in tests/keyboard-accessibility.test.tsx
+    // a11y addon not installed — accessibility is validated via Playwright axe
+    // audits and keyboard interaction tests in apps/web/e2e/accessibility.spec.ts
+    // (CI job `accessibility-audit`), plus the manual sign-off matrix in
+    // docs/A11Y_MANUAL_MATRIX.md
     // a11y: { ... },
   },
 };
