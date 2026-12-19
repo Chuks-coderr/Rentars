@@ -4,7 +4,7 @@
 
 | Task | Command |
 |---|---|
-| Install all deps | `yarn install` |
+| Install all deps | `yarn install` (root + web) then `bun install` in `apps/backend` |
 | Start full stack | `yarn dev` |
 | Lint (check) | `yarn lint` |
 | Lint + autofix | `yarn lint:fix` |
@@ -16,7 +16,13 @@
 | Validate DB migrations | `yarn workspace rentars-backend validate:migrations` |
 | Seed database | `yarn workspace rentars-backend db:seed` |
 | Build all | `yarn build` |
+| Check workspace managers | `node scripts/check-workspaces.mjs` |
+| Audit all deps | `yarn audit:all` |
 
+> **Package manager rules:** root and `apps/web` use **Yarn Classic**;
+> `apps/backend` uses **Bun**; `apps/contracts` uses **Cargo**.
+> See `docs/PACKAGE_MANAGERS.md` for the full strategy.
+>
 > Operator-facing procedures (staging/testnet deployment, recovery) live outside this
 > guide: see [`DEPLOYMENT.md`](./DEPLOYMENT.md) and
 > [`docs/RECOVERY_RUNBOOK.md`](./docs/RECOVERY_RUNBOOK.md). This file covers local
@@ -37,11 +43,18 @@
 3. Install all workspace dependencies from the repo root:
 
    ```bash
+   # Step 1: root workspace + apps/web (Yarn Classic)
    yarn install
+
+   # Step 2: apps/backend (Bun)
+   cd apps/backend && bun install && cd ../..
    ```
 
-   > **Note:** The project uses **Yarn 1 (Classic)** workspaces. Do not use `npm install` or `bun install`
-   > at the root — they will ignore the workspace layout.
+   > **Note:** The project uses **Yarn 1 (Classic)** workspaces for the root and
+   > `apps/web`. **Bun** is used exclusively for `apps/backend`. Do **not** use
+   > `npm install` in any workspace — it generates a `package-lock.json` that
+   > conflicts with the Yarn/Bun lockfiles. See `docs/PACKAGE_MANAGERS.md` for
+   > the full strategy.
 
 ---
 
@@ -149,14 +162,14 @@ yarn workspace rentars-backend db:seed
 cd apps/contracts
 
 # Build all contracts to WASM
-cargo build --target wasm32-unknown-unknown --release
+cargo build --target wasm32-unknown-unknown --release --workspace
 
 # Run contract unit tests (pure Rust, no Stellar network needed)
-cargo test
+cargo test --workspace
 
 # Deploy to Stellar Testnet (requires Stellar CLI + funded testnet account)
 stellar contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/rental_contract.wasm \
+  --wasm target/wasm32-unknown-unknown/release/booking.wasm \
   --network testnet \
   --source <YOUR_SECRET_KEY>
 ```
@@ -272,9 +285,18 @@ All jobs run on every push or PR to `main`, `master`, or `develop`.
 
 ### Lockfile note
 
-Use **Yarn 1** so `yarn.lock` is the canonical lockfile. If a clean checkout only has
-`package-lock.json`, run `yarn install` once to regenerate `yarn.lock`, then commit it.
-Do not commit `npm install` output.
+This project commits three lockfiles:
+
+| Workspace | Lockfile | Manager |
+|-----------|---------|---------|
+| Root + `apps/web` | `yarn.lock` / `apps/web/yarn.lock` | Yarn Classic 1.x |
+| `apps/backend` | `apps/backend/bun.lock` | Bun |
+| `apps/contracts` | `apps/contracts/Cargo.lock` | Cargo |
+
+After editing any `package.json` or `Cargo.toml`, regenerate the lockfile with
+the correct tool and commit it in the same PR. `package-lock.json` files are
+excluded by `.gitignore` — if one appears, delete it and use `yarn install` or
+`bun install` instead. See `docs/PACKAGE_MANAGERS.md` for the full rules.
 
 ---
 

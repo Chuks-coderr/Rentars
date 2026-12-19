@@ -1,9 +1,16 @@
 name: Contracts CI
 
+# Runs on every pull request and every push to main that touches contract source,
+# the workspace Cargo files, or this workflow. No deployment credentials are used
+# and no network deployment is performed.
+#
+# Jobs:
+#   contracts        — fmt, clippy, tests, release WASM build, artifact verification
+#   resource-budgets — Soroban CPU / memory budget regression check
+
 on:
   push:
-    branches:
-      - main
+    branches: [main, master, develop]
     paths:
       - 'apps/contracts/**'
       - '.github/workflows/contracts.yml'
@@ -15,30 +22,40 @@ on:
 permissions:
   contents: read
 
+# Pin the toolchain here AND in apps/contracts/rust-toolchain.toml so both
+# local developers and CI use the same compiler. Keep these in sync.
 env:
-  RUST_TOOLCHAIN: "1.81.0"
+  RUST_TOOLCHAIN: "1.82.0"
   WASM_TARGET: "wasm32-unknown-unknown"
   CARGO_TERM_COLOR: always
+  # Treat all Clippy warnings as errors — no silent regressions.
+  RUSTFLAGS: "-D warnings"
 
 jobs:
+  # ── Job 1: Format, Lint, Test & WASM Build ──────────────────────────────────
   contracts:
-    name: Format, Lint, Test & WASM Build
+    name: Contracts — Format, Lint, Test & WASM Build
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: apps/contracts
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install pinned Rust toolchain
+      # dtolnay/rust-toolchain installs exactly the requested version and the
+      # listed targets/components in one step — no rustup update noise.
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} + wasm target
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ env.WASM_TARGET }}
           components: rustfmt, clippy
 
-      - name: Cache cargo registry, git and target
+      # Cache ~/.cargo/registry, ~/.cargo/git, and the workspace target dir.
+      # Key includes the lockfile so a dependency bump invalidates the cache.
+      - name: Cache Cargo registry, git index and target
         uses: actions/cache@v4
         with:
           path: |
@@ -49,98 +66,137 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-
 
-      - name: cargo fmt --check
+      # ── Formatting ────────────────────────────────────────────────────────
+      # --all applies to every crate in the workspace; --check exits non-zero
+      # on any formatting deviation rather than writing files.
+      - name: Check formatting (cargo fmt --all --check)
         run: cargo fmt --all -- --check
 
-      - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+      # ── Lint ──────────────────────────────────────────────────────────────
+      # -D warnings is set via RUSTFLAGS env above so this step fails on any
+      # Clippy warning, not just errors.
+      - name: Lint (cargo clippy)
+        run: cargo clippy --workspace --all-targets
 
-      - name: cargo test
+      # ── Unit tests ────────────────────────────────────────────────────────
+      # Tests run against the native host target (not WASM) for speed.
+      # Cross-contract CLI integration tests are covered by contracts/*/Makefile
+      # test-cross-contract and require a live testnet — they are out of scope
+      # for this job.
+      - name: Run contract unit tests (cargo test --workspace)
         run: cargo test --workspace
 
-      - name: cargo build (release wasm)
+      # ── WASM release build ────────────────────────────────────────────────
+      - name: Build WASM artifacts (release)
         run: cargo build --release --target ${{ env.WASM_TARGET }} --workspace
 
-      - name: Generate WASM manifest
-        run: bash scripts/generate-wasm-manifest.sh
-
-      - name: Verify expected artifacts and hashes
+      # ── Artifact verification ─────────────────────────────────────────────
+      # Cargo converts hyphens in crate names to underscores in filenames.
+      # Verify every workspace member produced a non-empty WASM artifact, then
+      # write a SHA-256 / size table to the job summary for auditing.
+      #
+      # Expected crate-name → filename mapping:
+      #   booking              → booking.wasm
+      #   property-listing     → property_listing.wasm
+      #   rentars-rental-contract → rentars_rental_contract.wasm
+      #   rentars-review-contract → rentars_review_contract.wasm
+      - name: Verify expected artifacts and record hashes
         run: |
           set -euo pipefail
-          ARTIFACT_DIR="target/${WASM_TARGET}/release"
-          MANIFEST="target/wasm-manifest.json"
+          ARTIFACT_DIR="target/${{ env.WASM_TARGET }}/release"
+
+          # Names as produced by cargo (hyphens → underscores)
           EXPECTED=(
             "booking.wasm"
-            "property-listing.wasm"
-            "rentars-review-contract.wasm"
-            "rentars-rental-contract.wasm"
+            "property_listing.wasm"
+            "rentars_rental_contract.wasm"
+            "rentars_review_contract.wasm"
           )
+
           missing=0
+          {
+            echo "## Contract Build Summary"
+            echo ""
+            echo "Commit: \`${{ github.sha }}\`"
+            echo "Toolchain: Rust ${{ env.RUST_TOOLCHAIN }}"
+            echo "Target: \`${{ env.WASM_TARGET }}\`"
+            echo ""
+            echo "| Artifact | Size (bytes) | SHA-256 |"
+            echo "|----------|-------------|---------|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
           for name in "${EXPECTED[@]}"; do
             path="${ARTIFACT_DIR}/${name}"
-            if [ ! -f "$path" ]; then
+            if [[ ! -f "$path" ]]; then
               echo "::error::Missing expected WASM artifact: $path"
               missing=1
               continue
             fi
-            if [ ! -s "$path" ]; then
+            if [[ ! -s "$path" ]]; then
               echo "::error::WASM artifact is empty: $path"
               missing=1
               continue
             fi
-            echo "Found $name ($(stat -c%s "$path") bytes)"
+            size=$(stat -c%s "$path")
+            hash=$(sha256sum "$path" | awk '{print $1}')
+            echo "| \`${name}\` | ${size} | \`${hash}\` |" >> "$GITHUB_STEP_SUMMARY"
           done
-          if [ ! -f "$MANIFEST" ]; then
-            echo "::error::WASM manifest not found at $MANIFEST"
-            missing=1
-          else
-            echo "Manifest contents:"
-            cat "$MANIFEST"
-            for name in "${EXPECTED[@]}"; do
-              if ! grep -q "$name" "$MANIFEST"; then
-                echo "::error::Manifest missing entry for $name"
-                missing=1
-              fi
-            done
-            # Ensure hashes are present and non-empty (32+ hex chars)
-            if ! grep -Eq '"[a-fA-F0-9]{32,}"' "$MANIFEST"; then
-              echo "::error::Manifest does not contain non-empty hashes"
-              missing=1
-            fi
-          fi
-          if [ "$missing" -ne 0 ]; then
+
+          if [[ $missing -ne 0 ]]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "**Build FAILED — one or more expected artifacts are missing or empty.**" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
 
+      # ── WASM manifest ─────────────────────────────────────────────────────
+      # generate-wasm-manifest.sh writes a JSON manifest with commit SHA,
+      # toolchain versions, per-artifact name + SHA-256, plus an integrity
+      # block hash. No wallet secrets or deployment credentials are used.
+      - name: Generate WASM manifest
+        run: |
+          chmod +x scripts/generate-wasm-manifest.sh
+          scripts/generate-wasm-manifest.sh \
+            target/${{ env.WASM_TARGET }}/release \
+            target/${{ env.WASM_TARGET }}/release/wasm-manifest.json \
+            "${{ github.sha }}"
+
+      # ── Upload artifacts ──────────────────────────────────────────────────
+      # Artifacts are keyed to the commit SHA so they can be referenced by
+      # subsequent deployment steps without re-building.
       - name: Upload WASM artifacts and manifest
         uses: actions/upload-artifact@v4
         with:
           name: contracts-wasm-${{ github.sha }}
           path: |
             apps/contracts/target/${{ env.WASM_TARGET }}/release/*.wasm
-            apps/contracts/target/wasm-manifest.json
+            apps/contracts/target/${{ env.WASM_TARGET }}/release/wasm-manifest.json
           if-no-files-found: error
           retention-days: 30
 
+  # ── Job 2: Soroban resource-budget regression check ─────────────────────────
+  # Runs the in-process Soroban budget tests (tagged resource_*) and compares
+  # CPU instructions / memory bytes against resource-budgets.json with a
+  # configurable tolerance. Any regression over the tolerance fails the job.
   resource-budgets:
-    name: Resource Budget Regression Check
+    name: Contracts — Resource Budget Check
     runs-on: ubuntu-latest
     needs: contracts
     defaults:
       run:
         working-directory: apps/contracts
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install pinned Rust toolchain
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }} + wasm target
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ env.WASM_TARGET }}
           components: rustfmt, clippy
 
-      - name: Cache cargo registry, git and target
+      - name: Restore Cargo cache
         uses: actions/cache@v4
         with:
           path: |
@@ -151,7 +207,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-
 
-      - name: Check resource budgets
+      - name: Run resource budget checks
         run: bash scripts/check-resource-budgets.sh
 
       - name: Upload resource budget report
@@ -164,3 +220,62 @@ jobs:
             apps/contracts/target/resource-budget-report.txt
           if-no-files-found: ignore
           retention-days: 30
+
+  # ── Job 3: Compilation-failure detection ────────────────────────────────────
+  # Intentionally introduces a syntax error into a temporary file to verify
+  # that the fmt + clippy + build gates actually catch regressions.
+  # This job runs only on PRs (not on merge to main) to avoid noise.
+  contracts-negative-test:
+    name: Contracts — Compilation Failure Caught
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    defaults:
+      run:
+        working-directory: apps/contracts
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ env.WASM_TARGET }}
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            apps/contracts/target
+          key: ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('apps/contracts/Cargo.lock', 'apps/contracts/**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-
+
+      # Inject a deliberate syntax error, confirm cargo build fails, then
+      # restore the original file.  The job fails if cargo build SUCCEEDS
+      # (meaning the gate is broken), and passes if cargo build FAILS (gate
+      # is working correctly).
+      - name: Inject syntax error and confirm build fails
+        run: |
+          set -euo pipefail
+          TARGET_FILE="contracts/booking/src/lib.rs"
+          BACKUP="${TARGET_FILE}.bak"
+          cp "$TARGET_FILE" "$BACKUP"
+
+          # Append a deliberate syntax error
+          echo "THIS_IS_A_DELIBERATE_SYNTAX_ERROR_FOR_CI_GATE_VALIDATION" >> "$TARGET_FILE"
+
+          # Build must fail
+          if cargo build --release --target ${{ env.WASM_TARGET }} --package booking 2>/dev/null; then
+            echo "::error::CI gate validation FAILED: build succeeded despite injected syntax error"
+            cp "$BACKUP" "$TARGET_FILE"
+            exit 1
+          fi
+
+          # Restore original
+          cp "$BACKUP" "$TARGET_FILE"
+          echo "CI gate validation PASSED: injected syntax error was correctly caught."

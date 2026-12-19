@@ -4,7 +4,12 @@ dist
 .env
 .env*.local
 .env.production
-*.lock
+# NOTE: lockfiles are deliberately COMMITTED so CI installs are frozen and
+# reproducible (root yarn.lock, apps/backend/bun.lock, apps/contracts/Cargo.lock).
+# npm lockfiles are intentionally NOT committed: npm is not a supported package
+# manager in any workspace (see docs/PACKAGE_MANAGERS.md).
+package-lock.json
+**/package-lock.json
 target
 coverage
 .nyc_output

@@ -1050,13 +1050,17 @@ Advisory scanning runs in CI and on a schedule:
 
 - **CI:** `.github/workflows/dependency-audit.yml` runs on every pull request that
   touches a manifest or lockfile, and on a nightly schedule. It runs
-  `bun audit` (backend), `yarn npm audit` (web), and `cargo audit`
+  `bun audit` (backend), `yarn audit --level high` (web), and `cargo audit`
   (contracts), and fails the job on any advisory at or above the configured
   severity threshold.
 - **Dependabot:** `.github/dependabot.yml` opens grouped PRs for low-risk
   patch/minor updates only. Major and runtime-sensitive packages (Next.js/React,
   wallet SDKs, Supabase/PostgreSQL clients, and Rust contract crates) are
   excluded from grouping and raised as individual PRs.
+- **Advisory expiry:** `.github/workflows/security-scan.yml` (`advisory-expiry` job)
+  and `.github/workflows/dependency-audit.yml` (`audit-exceptions-expiry` job)
+  scan suppression files for expired entries and fail the build if any are found.
+  This ensures stale suppressions are never silently persistent.
 
 Each finding must report the package name, installed version, patched version,
 advisory ID, and severity so it is actionable without leaving CI.
@@ -1133,7 +1137,10 @@ When a vulnerability cannot be remediated within its response window:
 4. Review all open exceptions at the quarterly review; expired exceptions must be
    remediated or re-justified with a new expiration date.
 
-Exceptions are documented and reviewed — never silently ignored.
+Exceptions are documented and reviewed — never silently ignored. The
+`audit-exceptions-expiry` CI job (`dependency-audit.yml`) and the
+`advisory-expiry` job (`security-scan.yml`) enforce this by failing if any
+suppression entry has passed its expiry date.
 
 ---
 
