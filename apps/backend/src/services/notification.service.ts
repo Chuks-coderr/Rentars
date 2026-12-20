@@ -1,6 +1,7 @@
 import { supabase } from '../config/supabase.js';
 import { emailService } from './email.service.js';
 import { buildPreferenceUrlForUser } from './preferenceToken.js';
+import { stripDisputeInternalFields } from './disputePolicy.js';
 import type { ServiceResponse } from './index.js';
 import { decodeCursor, buildCursorPage } from '../utils/cursor.js';
 import type { PaginatedResult } from '../types/pagination.js';
@@ -1386,31 +1387,10 @@ const DISPUTE_STAGE_NOTIFICATION_TYPE: Record<DisputeTimelineStage, Notification
 };
 
 /**
- * Fields that must never be forwarded to participants from dispute records.
- * Reviewer notes, evidence and internal identifiers stay server-side.
- */
-const DISPUTE_INTERNAL_KEYS = [
-  'evidence',
-  'evidenceUrls',
-  'evidence_urls',
-  'reviewerNotes',
-  'reviewer_notes',
-  'reviewerId',
-  'reviewer_id',
-  'internalNotes',
-  'internal_notes',
-  'adminNotes',
-  'admin_notes',
-  'resolutionNotes',
-  'resolution_notes',
-  'internalNote',
-  'supportLink',
-] as const;
-
-/**
  * Build a participant-safe payload for a dispute timeline notification.
  * Only whitelisted, participant-facing fields are copied; anything else
- * (evidence, reviewer notes, internal identifiers) is dropped.
+ * (evidence, reviewer notes, internal identifiers) is dropped via the shared
+ * dispute policy redaction (`stripDisputeInternalFields`).
  */
 export function buildDisputeTimelinePayload(
   stage: DisputeTimelineStage,
@@ -1442,10 +1422,8 @@ export function buildDisputeTimelinePayload(
     if (input[key] !== undefined) payload[key] = input[key];
   }
 
-  // Defensive: strip any internal keys that slipped through.
-  for (const key of DISPUTE_INTERNAL_KEYS) {
-    delete payload[key];
-  }
+  // Defensive: strip any internal keys that slipped through (shared policy).
+  stripDisputeInternalFields(payload);
 
   return payload;
 }

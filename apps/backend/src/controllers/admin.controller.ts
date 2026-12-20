@@ -16,9 +16,13 @@ import {
   MODERATION_STATES,
 } from '@/services/propertyModeration.service.js';
 import {
-  recordDisputeDecision,
-  getDisputeDecision,
+  assignDisputeReviewer,
+  buildDisputeAdminListItem,
   DisputeDecisionError,
+  getDisputeAdminTimeline,
+  mapSettlementState,
+  recordDisputeDecision,
+  reopenDispute,
 } from '@/services/disputeDecision.service.js';
 import { z } from 'zod';
 import {
@@ -968,16 +972,65 @@ export async function getEscrowReconciliationHandler(req: AdminRequest, res: Res
   res.json({ booking, attempts: attempts ?? [] });
 }
 
-// ─── Dispute management ───────────────────────────────────────────────────────
+// ─── Dispute management (#1175) ──────────────────────────────────────────────
+//
+// Dispute administration is split into explicit, auditable steps:
+//   assign reviewer → record decision (evidence + reasoning + payment
+//   consequence) → settle (refund/release verified separately) → reopen on
+//   failed settlement. A decision NEVER implies the money moved; the admin
+//   list/timeline always shows decision and settlement state apart.
 
-const resolveDisputeSchema = z.object({
-  resolution_note: z.string().min(1, 'resolution_note is required').max(2000),
-  outcome: z.enum(['refund_tenant', 'release_to_host', 'split']).optional(),
+const assignDisputeReviewerSchema = z.object({
+  reviewer_id: z.string().uuid('reviewer_id must be a valid UUID'),
 });
+
+const disputeDecisionSchema = z.object({
+  outcome: z.enum(['refund_tenant', 'release_to_host', 'split']),
+  resolution_note: z
+    .string()
+    .min(10, 'resolution_note must be at least 10 characters')
+    .max(2000),
+  payment_consequence: z.enum(['refund', 'release', 'split', 'none']).optional(),
+  evidence_refs: z
+    .array(z.string().uuid('evidence_refs entries must be UUIDs'))
+    .max(50)
+    .optional(),
+});
+
+const resolveDisputeAdminSchema = disputeDecisionSchema;
+
+const reopenDisputeSchema = z.object({
+  reason: z.string().min(10, 'reason must be at least 10 characters').max(2000),
+});
+
+/** Map DisputeDecisionError / service codes onto HTTP responses. */
+function sendDisputeError(
+  res: Response,
+  failure: { error?: unknown; statusCode?: number; code?: string },
+): void {
+  const err = failure.error as DisputeDecisionError | string | undefined;
+  const status =
+    failure.statusCode
+    ?? (err instanceof DisputeDecisionError ? err.statusCode : undefined)
+    ?? 400;
+  const code =
+    failure.code
+    ?? (err instanceof DisputeDecisionError ? err.code : undefined)
+    ?? 'DISPUTE_ERROR';
+  const message =
+    err instanceof DisputeDecisionError || typeof err === 'string'
+      ? String(err instanceof DisputeDecisionError ? err.message : err)
+      : 'Dispute operation failed';
+
+  res.status(status).json({ error: { code, message } });
+}
 
 /**
  * GET /api/v1/admin/disputes
- * List open disputes.
+ *
+ * Lists disputes with their decision and settlement state reported separately,
+ * so the console can always show "decision recorded" apart from "settlement
+ * verified".
  */
 export async function listDisputes(req: AdminRequest, res: Response): Promise<void> {
   if (!(await enforceOperation(req, res, 'disputes:read'))) return;
@@ -986,10 +1039,15 @@ export async function listDisputes(req: AdminRequest, res: Response): Promise<vo
   const limit = Math.min(100, Math.max(1, Number(req.query.limit ?? 20)));
   const offset = (page - 1) * limit;
 
-  const { data, error, count } = await supabase
+  // Open disputes = disputed bookings whose settlement has not been verified.
+  const { data: bookings, error, count } = await supabase
     .from('bookings')
-    .select('id, property_id, user_id, status, check_in, check_out, total_price, created_at', { count: 'exact' })
-    .eq('status', 'disputed')
+    .select(
+      'id, property_id, user_id, status, dispute_status, check_in, check_out, total_price, created_at',
+      { count: 'exact' },
+    )
+    .in('status', ['Disputed', 'Completed', 'Cancelled'])
+    .in('dispute_status', ['raised', 'under_review', 'decision_recorded', 'settlement_failed'])
     .order('created_at', { ascending: false })
     .range(offset, offset + limit - 1);
 
@@ -998,12 +1056,231 @@ export async function listDisputes(req: AdminRequest, res: Response): Promise<vo
     return;
   }
 
-  res.json({ data, meta: { page, limit, total: count ?? 0 } });
+  const rows = (bookings ?? []) as Array<{
+    id: string;
+    property_id: string | null;
+    user_id: string | null;
+    status: string | null;
+    dispute_status: string | null;
+    check_in: string | null;
+    check_out: string | null;
+    total_price: number | null;
+    created_at: string | null;
+  }>;
+
+  const bookingIds = rows.map((row) => row.id);
+  const [disputesResult, decisionsResult] = await Promise.all([
+    bookingIds.length
+      ? supabase
+          .from('disputes')
+          .select(
+            'booking_id, status, assigned_reviewer_id, opened_at, under_review_at, decided_at, resolved_at',
+          )
+          .in('booking_id', bookingIds)
+      : Promise.resolve({ data: [], error: null }),
+    bookingIds.length
+      ? supabase.from('dispute_decisions').select('*').in('booking_id', bookingIds)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+
+  if (disputesResult.error || decisionsResult.error) {
+    res.status(500).json({
+      error: {
+        code: 'DB_ERROR',
+        message: disputesResult.error?.message ?? decisionsResult.error?.message ?? 'unknown',
+      },
+    });
+    return;
+  }
+
+  const disputeByBooking = new Map(
+    ((disputesResult.data ?? []) as Array<{
+      booking_id: string;
+      status: string | null;
+      assigned_reviewer_id: string | null;
+      opened_at: string | null;
+      under_review_at: string | null;
+      decided_at: string | null;
+      resolved_at: string | null;
+    }>).map((row) => [row.booking_id, row]),
+  );
+  const decisionByBooking = new Map(
+    ((decisionsResult.data ?? []) as unknown as Array<{
+      booking_id: string;
+      reviewer_id: string;
+      reviewer_role?: string | null;
+      decision: string;
+      reasoning?: string | null;
+      evidence_refs?: string[] | null;
+      payment_consequence?: string | null;
+      settlement_status: string;
+      settlement_reference?: string | null;
+      settlement_error?: string | null;
+      settled_at?: string | null;
+      created_at: string;
+    }>).map((row) => [row.booking_id, row]),
+  );
+
+  const data = rows.map((row) =>
+    buildDisputeAdminListItem(
+      row,
+      (disputeByBooking.get(row.id) as Parameters<typeof buildDisputeAdminListItem>[1]) ?? null,
+      (decisionByBooking.get(row.id) as Parameters<typeof buildDisputeAdminListItem>[2]) ?? null,
+    ),
+  );
+
+  res.json({ data, meta: { page, limit, total: count ?? data.length } });
+}
+
+/**
+ * GET /api/v1/admin/disputes/:id/timeline
+ *
+ * Full, auditable dispute dossier: assignment, decision (reviewer, reasoning,
+ * evidence refs, payment consequence), append-only status timeline, and the
+ * verified settlement state. Admin/moderator only.
+ */
+export async function getDisputeTimeline(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'disputes:read'))) return;
+
+  const id = getRouteId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: { code: 'INVALID_ID', message: 'Dispute ID is required' } });
+    return;
+  }
+
+  const result = await getDisputeAdminTimeline(id, { id: req.adminId, role: req.adminRole });
+  if (!result.success) {
+    sendDisputeError(res, result);
+    return;
+  }
+
+  res.json({ data: result.data });
+}
+
+/**
+ * GET /api/v1/admin/disputes/:id/evidence
+ *
+ * Evidence access is restricted to authorized administrators; every read is
+ * audited by the service. Parties never receive raw evidence content.
+ */
+export async function getDisputeEvidence(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'disputes:evidence'))) return;
+
+  const id = getRouteId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: { code: 'INVALID_ID', message: 'Dispute ID is required' } });
+    return;
+  }
+
+  const result = await new BookingService().getDisputeEvidence(id, {
+    id: req.adminId,
+    role: req.adminRole,
+  });
+  if (!result.success) {
+    res.status(result.statusCode ?? (result.error?.startsWith('Forbidden') ? 403 : 400)).json({
+      error: { code: 'DISPUTE_EVIDENCE_FORBIDDEN', message: result.error },
+    });
+    return;
+  }
+
+  res.json({ data: result.data });
+}
+
+/**
+ * POST /api/v1/admin/disputes/:id/assign
+ *
+ * Assigns the administrator responsible for investigating the dispute. Only
+ * admins/moderators may assign, and only while no decision is recorded.
+ */
+export async function assignDisputeReviewerHandler(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'disputes:assign'))) return;
+
+  const id = getRouteId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: { code: 'INVALID_ID', message: 'Dispute ID is required' } });
+    return;
+  }
+
+  const parsed = assignDisputeReviewerSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors } });
+    return;
+  }
+
+  const result = await assignDisputeReviewer(id, { id: req.adminId, role: req.adminRole }, parsed.data.reviewer_id);
+  if (!result.success) {
+    sendDisputeError(res, result);
+    return;
+  }
+
+  res.json({ data: result.data });
+}
+
+/**
+ * POST /api/v1/admin/disputes/:id/decision
+ *
+ * Records the dispute DECISION only: reviewer, outcome, reasoning, evidence
+ * references and the intended payment consequence. No funds move here; the
+ * settlement state stays pending until the refund/release path verifies it.
+ */
+export async function recordDisputeDecisionHandler(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'disputes:resolve'))) return;
+
+  const id = getRouteId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: { code: 'INVALID_ID', message: 'Dispute ID is required' } });
+    return;
+  }
+
+  const parsed = disputeDecisionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors } });
+    return;
+  }
+
+  const result = await recordDisputeDecision({
+    bookingId: id,
+    actor: { id: req.adminId, role: req.adminRole },
+    outcome: parsed.data.outcome,
+    reasoning: parsed.data.resolution_note,
+    evidenceRefs: parsed.data.evidence_refs,
+    paymentConsequence: parsed.data.payment_consequence,
+  });
+  if (!result.success) {
+    sendDisputeError(res, result);
+    return;
+  }
+
+  await auditLogger.log({
+    actorId: req.adminId,
+    action: 'dispute.decision_recorded',
+    resourceType: 'dispute',
+    resourceId: id,
+    ip: req.ip,
+    meta: {
+      outcome: parsed.data.outcome,
+      payment_consequence: parsed.data.payment_consequence ?? null,
+      evidence_count: parsed.data.evidence_refs?.length ?? 0,
+    },
+  });
+
+  res.json({
+    data: result.data,
+    meta: {
+      settlement_state: mapSettlementState(
+        (result.data as { settlement_status?: string } | null)?.settlement_status,
+      ),
+      message: 'Decision recorded. Financial settlement is tracked separately.',
+    },
+  });
 }
 
 /**
  * POST /api/v1/admin/disputes/:id/resolve
- * Resolve a dispute with a resolution note.
+ *
+ * Records the decision and then attempts settlement. The response reports the
+ * decision and the settlement state separately: a `pending` or `failed`
+ * settlement leaves the dispute open even though the decision stands.
  */
 export async function resolveDispute(req: AdminRequest, res: Response): Promise<void> {
   if (!(await enforceOperation(req, res, 'disputes:resolve'))) return;
@@ -1014,59 +1291,191 @@ export async function resolveDispute(req: AdminRequest, res: Response): Promise<
     return;
   }
 
-  const parsed = resolveDisputeSchema.safeParse(req.body);
+  const parsed = resolveDisputeAdminSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors } });
     return;
   }
 
-  const { resolution_note, outcome } = parsed.data;
-
-  const { data: booking, error: loadError } = await supabase
-    .from('bookings')
-    .select('status')
-    .eq('id', id)
-    .maybeSingle();
-  if (loadError) {
-    res.status(500).json({ error: { code: 'DB_ERROR', message: loadError.message } });
-    return;
-  }
-  if (!booking) {
-    res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Booking not found' } });
-    return;
-  }
-
-  const currentStatus = String((booking as { status?: string }).status ?? '');
-  const fromStatus = currentStatus.toLowerCase() === 'disputed' ? 'Disputed' : currentStatus;
-  const toStatus = outcome === 'release_to_host' ? 'Completed' : 'Cancelled';
-
-  // Route through the state machine: the status change and its history entry
-  // are committed together, and invalid transitions write no history.
-  const transition = await new BookingService().transitionStatus(
+  const result = await new BookingService().resolveDispute(
     id,
-    fromStatus,
-    toStatus,
-    req.adminId,
-    resolution_note,
-    { dispute_status: 'resolved' },
+    { id: req.adminId, role: req.adminRole },
+    {
+      outcome: parsed.data.outcome,
+      reasoning: parsed.data.resolution_note,
+      evidenceRefs: parsed.data.evidence_refs,
+      paymentConsequence: parsed.data.payment_consequence,
+    },
   );
-  if (!transition.success) {
-    res.status(transition.statusCode ?? 409).json({
-      error: { code: 'INVALID_TRANSITION', message: transition.error },
+  if (!result.success) {
+    res.status(result.statusCode ?? (result.error?.startsWith('Forbidden') ? 403 : 409)).json({
+      error: { code: result.code ?? 'DISPUTE_RESOLUTION_FAILED', message: result.error },
     });
     return;
   }
 
-  await auditLogger.log({
+  res.json({ data: result.data });
+}
+
+/**
+ * POST /api/v1/admin/disputes/:id/reopen
+ *
+ * Reopens a dispute whose settlement was not verified (failed or still
+ * pending). The recorded decision is preserved for audit; the dispute returns
+ * to review so a corrected decision can follow once settlement is fixed.
+ */
+export async function reopenDisputeHandler(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'disputes:reopen'))) return;
+
+  const id = getRouteId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: { code: 'INVALID_ID', message: 'Dispute ID is required' } });
+    return;
+  }
+
+  const parsed = reopenDisputeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors } });
+    return;
+  }
+
+  const result = await reopenDispute(id, { id: req.adminId, role: req.adminRole }, parsed.data.reason);
+  if (!result.success) {
+    sendDisputeError(res, result);
+    return;
+  }
+
+  res.json({ data: result.data });
+}
+
+// ─── Property moderation queue / bulk actions (#979) ─────────────────────────
+
+/**
+ * GET /api/v1/admin/properties/moderation-queue
+ */
+export async function listPropertyModerationQueue(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'moderation:queue_read'))) return;
+
+  const result = await listModerationQueueService({
+    page: Number(req.query.page ?? 1),
+    limit: Number(req.query.limit ?? 20),
+  });
+  if (!result.success) {
+    res.status(500).json({ error: { code: 'DB_ERROR', message: result.error } });
+    return;
+  }
+
+  res.json({ data: result.data.items, meta: result.data });
+}
+
+/**
+ * POST /api/v1/admin/properties/bulk-moderate
+ *
+ * Version-guarded bulk moderation. Every item is explicit and carries the
+ * version the operator reviewed; stale versions fail per item only.
+ */
+export async function bulkModerateProperties(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'moderation:bulk'))) return;
+
+  const schema = z
+    .object({
+      action: z.enum(MODERATION_ACTIONS),
+      property_ids: z.array(z.string().uuid()).min(1).max(200),
+      reason: z.string().min(10).max(2000),
+      expected_versions: z
+        .array(z.object({ id: z.string().uuid(), version: z.number().int().nonnegative() }))
+        .min(1)
+        .max(200),
+    })
+    .strict();
+
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors } });
+    return;
+  }
+
+  const result = await bulkModeratePropertiesService({
+    action: parsed.data.action,
+    propertyIds: parsed.data.property_ids,
+    reason: parsed.data.reason,
+    expectedVersions: parsed.data.expected_versions,
     actorId: req.adminId,
-    action: 'dispute.resolve',
-    resourceType: 'dispute',
-    resourceId: id,
-    ip: req.ip,
-    meta: { resolution_note, outcome },
+  });
+  if (!result.success) {
+    res.status(422).json({ error: { code: 'BULK_MODERATION_REJECTED', message: result.error } });
+    return;
+  }
+
+  res.json({ data: result.data });
+}
+
+// ─── Raw analytics access (ELEVATED, documented process only) ─────────────────
+
+const rawAnalyticsQuerySchema = z
+  .object({
+    start_date: z.string().datetime({ message: 'start_date must be a valid ISO 8601 datetime' }),
+    end_date: z.string().datetime({ message: 'end_date must be a valid ISO 8601 datetime' }),
+    limit: z.coerce.number().int().min(1).max(1000).default(100),
+    purpose: z.string().min(10, 'purpose must document why raw access is needed').max(500),
+  })
+  .strict();
+
+/**
+ * GET /api/v1/admin/analytics/raw
+ *
+ * The only route that returns per-event analytics rows. Requires the elevated
+ * raw scope (dual approval enforced by middleware), a documented purpose, and
+ * a bounded time window. Every access is audited with its stated purpose.
+ */
+export async function getRawAnalyticsHandler(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'analytics:raw'))) return;
+
+  const parsed = rawAnalyticsQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors } });
+    return;
+  }
+
+  const { start_date, end_date, limit, purpose } = parsed.data;
+
+  const windowError = validateAnalyticsWindow(start_date, end_date);
+  if (windowError) {
+    res.status(400).json({ error: { code: 'INVALID_WINDOW', message: windowError } });
+    return;
+  }
+
+  const { data, error, count } = await supabase
+    .from('search_analytics')
+    .select('id, query, results_count, created_at', { count: 'exact' })
+    .gte('created_at', start_date)
+    .lte('created_at', end_date)
+    .order('created_at', { ascending: false })
+    .limit(limit);
+
+  if (error) {
+    res.status(500).json({ error: { code: 'DB_ERROR', message: error.message } });
+    return;
+  }
+
+  await auditAnalyticsRead(req, 'search.raw', {
+    start_date,
+    end_date,
+    limit,
+    purpose,
+    rows: count ?? 0,
   });
 
-  res.json({ message: 'Dispute resolved.', resolution_note, outcome });
+  res.json({
+    data,
+    meta: {
+      start_date,
+      end_date,
+      limit,
+      purpose,
+      notice: 'Raw event access is audited. Cohort suppression does not apply to this elevated view.',
+    },
+  });
 }
 
 // ─── Dashboard ────────────────────────────────────────────────────────────────

@@ -113,16 +113,35 @@ export const raiseDisputeSchema = z.object({
 });
 
 export const resolveDisputeSchema = z.object({
-  resolution: z.enum(['refund_tenant', 'release_to_host'], {
-    errorMap: () => ({
-      message: 'resolution must be either refund_tenant or release_to_host',
-    }),
-  }),
+  // Decision outcome. `split` is recorded as its payment consequence; the
+  // escrow-level decision still resolves to one canonical side (#1175).
+  outcome: z.enum(['refund_tenant', 'release_to_host', 'split']).optional(),
+  // Legacy alias kept for older admin tooling.
+  resolution: z.enum(['refund_tenant', 'release_to_host']).optional(),
+  // Explicit decision reasoning — required so every decision is auditable.
+  resolution_note: z
+    .string()
+    .min(10, 'resolution_note must be at least 10 characters')
+    .max(2000, 'resolution_note must not exceed 2000 characters')
+    .optional(),
   admin_notes: z
     .string()
     .max(2000, 'admin_notes must not exceed 2000 characters')
     .optional(),
-});
+  // Explicit payment consequence, tracked separately from the decision.
+  payment_consequence: z.enum(['refund', 'release', 'split', 'none']).optional(),
+  // Evidence references attached to the decision (opaque ids only).
+  evidence_refs: z
+    .array(z.string().uuid('evidence_refs entries must be UUIDs'))
+    .max(50, 'evidence_refs must not exceed 50 entries')
+    .optional(),
+}).refine(
+  (data) => !!data.outcome || !!data.resolution,
+  { message: 'outcome (or legacy resolution) is required', path: ['outcome'] },
+).refine(
+  (data) => !!data.resolution_note || !!data.admin_notes,
+  { message: 'resolution_note is required so the decision is auditable', path: ['resolution_note'] },
+);
 
 // ─── Modification schemas ─────────────────────────────────────────────────────
 

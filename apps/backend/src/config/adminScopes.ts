@@ -69,7 +69,6 @@ export const DUAL_APPROVAL_REQUIRED = new Set<AdminScope>([
   'admin:disputes:resolve',
   'admin:refunds:approve',
   'admin:users:suspend',
-  'admin:ledger:adjust',
 ]);
 
 // ── Role → Scope mapping ──────────────────────────────────────────────────────
