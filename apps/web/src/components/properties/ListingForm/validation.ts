@@ -367,3 +367,125 @@ export function firstInvalidField(
 export function resolveFormError(error: FormError): ValidationMessage {
   return typeof error === 'string' ? { key: error } : error;
 }
+
+// ── Keyboard / screen-reader focus helpers (#1192) ───────────────────────────
+
+/**
+ * The first invalid field across the whole form, in rendered step order. Used on submit
+ * so a keyboard user is sent to the step and control that actually needs attention.
+ */
+export function firstInvalidFieldAcrossSteps(
+  errors: FormErrors,
+  steps: readonly ListingStep[] = Object.keys(STEP_RULES) as ListingStep[]
+): { step: ListingStep; field: string } | null {
+  for (const step of steps) {
+    const field = firstInvalidField(errors, STEP_FIELD_ORDER[step] ?? []);
+    if (field !== null && FIELD_STEP[field] === step) return { step, field };
+  }
+  const remaining = Object.keys(errors);
+  if (remaining.length === 0) return null;
+  const field = remaining[0];
+  const step = FIELD_STEP[field];
+  return step ? { step, field } : null;
+}
+
+/**
+ * Rendered order of the fields on each step. Mirrors the JSX order in the step
+ * components so `firstInvalidField` picks the control a sighted user sees first.
+ */
+export const STEP_FIELD_ORDER: Record<ListingStep, readonly string[]> = {
+  basic: ['title', 'description', 'propertyType', 'maxGuests', 'bedrooms', 'bathrooms'],
+  location: ['address', 'city', 'state', 'zipCode', 'country', 'latitude', 'longitude'],
+  amenities: ['amenities'],
+  photos: ['images'],
+  pricing: [
+    'pricePerNight',
+    'cleaningFee',
+    'serviceFee',
+    'minNights',
+    'maxNights',
+    'checkInTime',
+    'checkOutTime',
+  ],
+  rules: ['additionalRules', 'quietHoursStart', 'quietHoursEnd'],
+  review: ['agreeToTerms'],
+};
+
+/** Builds the DOM id a field's error message is rendered with, for aria-describedby. */
+export function fieldErrorId(field: string): string {
+  return `listing-${field}-error`;
+}
+
+/** Builds the DOM id of the field control itself, so focus can be moved to it. */
+export function fieldControlId(field: string): string {
+  return `listing-${field}`;
+}
+
+/**
+ * Moves focus to the first invalid control and returns the field that was focused, or
+ * null when there is nothing to focus (e.g. no DOM, or the control is not rendered yet).
+ * The control is scrolled into view and selected so the user can correct it immediately.
+ */
+export function focusField(field: string, root?: ParentNode | null): string | null {
+  if (typeof document === 'undefined') return null;
+  const scope: ParentNode = root ?? document;
+  const el = scope.querySelector<HTMLElement>(`#${CSS.escape(fieldControlId(field))}`);
+  if (!el) return null;
+  el.focus({ preventScroll: true });
+  if (typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+  return field;
+}
+
+/**
+ * Announces a validation summary through a polite live region so screen-reader users
+ * hear that the form could not be submitted and how many fields need attention.
+ * Returns the message that was announced (empty string when there are no errors).
+ */
+export function announceValidationErrors(
+  errors: FormErrors,
+  translate: (key: string, params?: Record<string, string | number>) => string,
+  liveRegion?: HTMLElement | null
+): string {
+  const count = Object.keys(errors).length;
+  if (count === 0) {
+    if (liveRegion) liveRegion.textContent = '';
+    return '';
+  }
+  const message = translate('listing.validation.summary', { count });
+  if (liveRegion) liveRegion.textContent = message;
+  return message;
+}
+
+/**
+ * Runs the full keyboard-friendly error flow: announce the errors, then move focus to
+ * the first invalid control on the given step (or the first invalid step overall).
+ * Returns the step and field that received focus so the caller can navigate there.
+ */
+export function focusFirstError(
+  errors: FormErrors,
+  options: {
+    step?: ListingStep;
+    steps?: readonly ListingStep[];
+    root?: ParentNode | null;
+    liveRegion?: HTMLElement | null;
+    translate?: (key: string, params?: Record<string, string | number>) => string;
+  } = {}
+): { step: ListingStep | null; field: string | null } {
+  const { step, steps, root, liveRegion, translate } = options;
+  if (translate) announceValidationErrors(errors, translate, liveRegion);
+
+  if (step) {
+    const field = firstInvalidField(errors, STEP_FIELD_ORDER[step] ?? []);
+    if (field !== null) {
+      focusField(field, root);
+      return { step, field };
+    }
+  }
+
+  const target = firstInvalidFieldAcrossSteps(errors, steps);
+  if (!target) return { step: null, field: null };
+  focusField(target.field, root);
+  return target;
+}

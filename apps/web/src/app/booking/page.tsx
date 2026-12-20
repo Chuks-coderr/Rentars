@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { AlertCircle, CheckCircle2 } from 'lucide-react';
+import { AlertCircle, CheckCircle2, WifiOff } from 'lucide-react';
 import BookingForm from '@/components/booking/BookingForm';
 import WalletConnectionModal from '@/components/booking/WalletConnectionModal';
 import HouseRulesAcknowledgement, {
@@ -34,6 +34,15 @@ export default function BookingPage() {
   const [showWalletModal, setShowWalletModal] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [isOffline, setIsOffline] = useState(false);
+
+  // Refs used to restore focus to the control that opened a dialog / gate.
+  const walletTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const submitErrorRef = useRef<HTMLDivElement | null>(null);
+  const rulesErrorRef = useRef<HTMLDivElement | null>(null);
+  const rulesGateRef = useRef<HTMLDivElement | null>(null);
+  const termsGateRef = useRef<HTMLDivElement | null>(null);
+  const mobileActionRef = useRef<HTMLButtonElement | null>(null);
 
   // Synchronous re-entry guard: a double click (or Enter + click) that lands
   // before React re-renders the disabled button cannot create a second booking.
@@ -67,6 +76,41 @@ export default function BookingPage() {
       setWalletConnected(true);
     }
   }, []);
+
+  // Track connectivity so we can mark content as stale and block unsafe
+  // mutations (booking creation) while offline.
+  useEffect(() => {
+    if (typeof navigator === 'undefined') return;
+    const update = () => setIsOffline(!navigator.onLine);
+    update();
+    window.addEventListener('online', update);
+    window.addEventListener('offline', update);
+    return () => {
+      window.removeEventListener('online', update);
+      window.removeEventListener('offline', update);
+    };
+  }, []);
+
+  // Move focus to newly surfaced errors so keyboard and screen-reader users
+  // are taken straight to the problem.
+  useEffect(() => {
+    if (submitError) submitErrorRef.current?.focus();
+  }, [submitError]);
+
+  useEffect(() => {
+    if (rulesError) rulesErrorRef.current?.focus();
+  }, [rulesError]);
+
+  // When the rules gate blocks submission, move focus to the acknowledgement
+  // control so the user can resolve it without hunting through the page.
+  useEffect(() => {
+    if (hasRulesToAcknowledge && !rulesGatePassed) {
+      const target = rulesGateRef.current?.querySelector<HTMLElement>(
+        'input, button, [tabindex]:not([tabindex="-1"])',
+      );
+      target?.focus();
+    }
+  }, [hasRulesToAcknowledge, rulesGatePassed]);
 
   // Fetch property rules — failures are surfaced (not silently swallowed) with
   // a guarded retry, so users can tell "no rules" apart from "request failed".
@@ -118,17 +162,27 @@ export default function BookingPage() {
   const submitBooking = useCallback(
     async (data: BookingPayload) => {
       if (isSubmittingRef.current) return;
+      if (isOffline) {
+        setSubmitError(
+          "You're offline. Reconnect to confirm this booking — your details are kept.",
+        );
+        return;
+      }
       if (!walletConnected || !walletAddress) {
         setShowWalletModal(true);
         return;
       }
 
       if (!rulesGatePassed) {
-        return; // button will be disabled, but guard anyway
+        // button will be disabled, but guard anyway
+        rulesGateRef.current?.querySelector<HTMLElement>('input, button')?.focus();
+        return;
       }
 
       if (!termsAcceptance) {
-        return; // button will be disabled, but guard anyway
+        // button will be disabled, but guard anyway
+        termsGateRef.current?.querySelector<HTMLElement>('input, button')?.focus();
+        return;
       }
 
       isSubmittingRef.current = true;
@@ -199,7 +253,7 @@ export default function BookingPage() {
         setIsSubmitting(false);
       }
     },
-    [walletConnected, walletAddress, rulesGatePassed, termsAcceptance, propertyId, rulesAcknowledgedAt, router],
+    [walletConnected, walletAddress, rulesGatePassed, termsAcceptance, propertyId, rulesAcknowledgedAt, router, isOffline],
   );
 
   const handleBookingSubmit = useCallback(
@@ -226,6 +280,16 @@ export default function BookingPage() {
     setWalletConnected(false);
   };
 
+  const openWalletModal = useCallback(() => {
+    setShowWalletModal(true);
+  }, []);
+
+  const closeWalletModal = useCallback(() => {
+    setShowWalletModal(false);
+    // Return focus to the control that opened the dialog.
+    requestAnimationFrame(() => walletTriggerRef.current?.focus());
+  }, []);
+
   return (
     <main className="min-h-screen bg-gray-50 dark:bg-gray-950 py-6 sm:py-8">
       <div className="max-w-2xl mx-auto px-4 pb-28 sm:pb-8">
@@ -235,6 +299,24 @@ export default function BookingPage() {
         <p className="text-sm sm:text-base text-gray-600 dark:text-gray-400 mb-6 sm:mb-8">
           Confirm your dates and complete payment from your wallet.
         </p>
+
+        {/* Offline / stale banner — announced and blocks unsafe mutations */}
+        {isOffline && (
+          <div
+            role="alert"
+            className="mb-6 flex items-start gap-3 rounded-lg border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950 p-4"
+          >
+            <WifiOff size={20} className="text-amber-600 flex-shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-amber-900 dark:text-amber-200">
+                You&apos;re offline
+              </p>
+              <p className="text-xs text-amber-700 dark:text-amber-400 mt-1">
+                Content may be stale. Booking is disabled until you reconnect.
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* Wallet Status Card */}
         <div className="mb-6">
@@ -267,7 +349,7 @@ export default function BookingPage() {
 
         {/* House rules fetch failure — visible, non-blocking, safe retry */}
         {rulesError && (
-          <div className="mb-6">
+          <div className="mb-6" ref={rulesErrorRef} tabIndex={-1} role="alert">
             <ErrorState
               variant="inline"
               title="House rules unavailable"
@@ -283,12 +365,12 @@ export default function BookingPage() {
             On narrow viewports this secondary content collapses into an
             accessible disclosure so the primary form stays in view. */}
         {houseRules && (
-          <div className="mb-6">
+          <div className="mb-6" ref={rulesGateRef}>
             <details
               className="sm:hidden rounded-lg border border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-900"
               open={!rulesGatePassed}
             >
-              <summary className="cursor-pointer select-none px-4 py-3 text-sm font-medium text-gray-900 dark:text-white">
+              <summary className="cursor-pointer select-none px-4 py-3 text-sm font-medium text-gray-900 dark:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2">
                 House rules{rulesGatePassed ? ' (acknowledged)' : ' — review required'}
               </summary>
               <div className="px-4 pb-4">
@@ -312,7 +394,7 @@ export default function BookingPage() {
         {/* Booking error — inline (never overlapping the submit button),
             announced via role="alert", with a retry that cannot duplicate */}
         {submitError && (
-          <div className="mb-6">
+          <div className="mb-6" ref={submitErrorRef} tabIndex={-1} role="alert">
             <ErrorState
               variant="inline"
               message={submitError}
@@ -326,14 +408,14 @@ export default function BookingPage() {
         {/* Booking form — disabled when rules not yet acknowledged */}
         <div className={hasRulesToAcknowledge && !rulesGatePassed ? 'opacity-50 pointer-events-none' : ''}>
           {hasRulesToAcknowledge && !rulesGatePassed && (
-            <p className="text-sm text-amber-700 mb-3 flex items-center gap-2">
+            <p role="alert" className="text-sm text-amber-700 mb-3 flex items-center gap-2">
               <AlertCircle size={15} aria-hidden="true" />
               Please acknowledge the house rules above to continue.
             </p>
           )}
 
           {/* Terms & Disclosures — must be accepted before confirming */}
-          <div className="mb-6">
+          <div className="mb-6" ref={termsGateRef}>
             <TermsDisclosure
               variant="booking"
               accepted={!!termsAcceptance}
@@ -346,7 +428,7 @@ export default function BookingPage() {
             pricePerNight={100}
             onSubmit={handleBookingSubmit}
             isLoading={isSubmitting}
-            disabled={!termsAcceptance}
+            disabled={!termsAcceptance || isOffline}
           />
         </div>
       </div>
@@ -356,6 +438,7 @@ export default function BookingPage() {
       <div className="fixed inset-x-0 bottom-0 z-30 border-t border-gray-200 dark:border-gray-800 bg-white/95 dark:bg-gray-900/95 backdrop-blur px-4 py-3 sm:hidden">
         {walletConnected && walletAddress ? (
           <button
+            ref={mobileActionRef}
             type="button"
             onClick={() => {
               const form = document.querySelector<HTMLFormElement>('form[data-booking-form]');
@@ -365,25 +448,32 @@ export default function BookingPage() {
                 form?.scrollIntoView({ behavior: 'smooth', block: 'center' });
               }
             }}
-            disabled={isSubmitting || !termsAcceptance || !rulesGatePassed}
+            disabled={isSubmitting || !termsAcceptance || !rulesGatePassed || isOffline}
+            aria-describedby={isOffline ? 'booking-offline-hint' : undefined}
             className="w-full min-h-[44px] rounded-lg bg-blue-600 px-4 py-3 text-sm font-semibold text-white disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
           >
-            {isSubmitting ? 'Booking…' : 'Confirm booking'}
+            {isSubmitting ? 'Booking…' : isOffline ? 'Offline — reconnect to book' : 'Confirm booking'}
           </button>
         ) : (
           <button
+            ref={walletTriggerRef}
             type="button"
-            onClick={() => setShowWalletModal(true)}
+            onClick={openWalletModal}
             className="w-full min-h-[44px] rounded-lg bg-blue-600 px-4 py-3 text-sm font-semibold text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
           >
             Connect wallet to book
           </button>
         )}
+        {isOffline && (
+          <span id="booking-offline-hint" className="sr-only">
+            Booking is disabled while you are offline.
+          </span>
+        )}
       </div>
 
       <WalletConnectionModal
         isOpen={showWalletModal}
-        onClose={() => setShowWalletModal(false)}
+        onClose={closeWalletModal}
         onConnect={handleWalletConnect}
       />
     </main>

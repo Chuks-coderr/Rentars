@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { notFound } from 'next/navigation';
 import BookingConfirmationPage from '@/components/booking/confirmation/BookingConfirmationPage';
+import { useOffline } from '@/hooks/useOffline';
 
 interface ConfirmationPageProps {
   params: {
@@ -115,6 +116,7 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
   const [state, setState] = useState<LoadState>({ kind: 'loading' });
   const [retryNonce, setRetryNonce] = useState(0);
   const [reconciling, setReconciling] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const pollAttemptsRef = useRef(0);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelledRef = useRef(false);
@@ -122,6 +124,13 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
   const accountIdRef = useRef<string | null>(null);
   const lastAppliedRef = useRef<string | null>(null);
   const inFlightRef = useRef(false);
+  const statusRegionRef = useRef<HTMLDivElement | null>(null);
+  const retryButtonRef = useRef<HTMLButtonElement | null>(null);
+  const reviewLinkRef = useRef<HTMLAnchorElement | null>(null);
+  const previousStateKindRef = useRef<LoadState['kind'] | null>(null);
+  const isOffline = useOffline();
+  const isStale = isOffline && state.kind === 'ready';
+=======
 
   const clearPendingTimeout = useCallback(() => {
     if (timeoutRef.current !== null) {
@@ -205,6 +214,27 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
     [],
   );
 
+  // Move focus to the status region when the load state changes so keyboard
+  // and screen-reader users are informed of the outcome without losing focus.
+  useEffect(() => {
+    const kind = state.kind;
+    const previous = previousStateKindRef.current;
+    previousStateKindRef.current = kind;
+
+    if (previous === null || previous === kind) return;
+
+    if (kind === 'error') {
+      retryButtonRef.current?.focus();
+    } else if (kind === 'ready') {
+      const target =
+        reviewLinkRef.current ?? statusRegionRef.current ?? null;
+      target?.focus();
+    } else if (kind === 'unauthorized' || kind === 'not-found') {
+      statusRegionRef.current?.focus();
+    }
+  }, [state.kind]);
+=======
+
   useEffect(() => {
     if (!validId) {
       setState({ kind: 'not-found' });
@@ -221,6 +251,9 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
       if (cancelledRef.current) return;
 
       setState(result);
+      if (result.kind === 'ready') {
+        setLastSyncedAt(Date.now());
+      }
 
       if (result.kind === 'ready' && isPending(result.data)) {
         schedulePoll(bookingId);
@@ -240,6 +273,9 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
         if (cancelledRef.current) return;
 
         setState(result);
+        if (result.kind === 'ready') {
+          setLastSyncedAt(Date.now());
+        }
 
         if (result.kind === 'ready' && isPending(result.data)) {
           schedulePoll(id);
@@ -267,6 +303,9 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
         const result = await fetchStatus(bookingId);
         if (cancelledRef.current) return;
         setState(result);
+        if (result.kind === 'ready') {
+          setLastSyncedAt(Date.now());
+        }
         if (result.kind === 'ready' && isPending(result.data)) {
           pollAttemptsRef.current = 0;
         }
@@ -302,14 +341,41 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
     setRetryNonce((n) => n + 1);
   };
 
+  const handleReviewKeyDown = (
+    event: React.KeyboardEvent<HTMLAnchorElement>,
+  ) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      statusRegionRef.current?.focus();
+    }
+  };
+
+  const lastSyncedLabel =
+    lastSyncedAt !== null
+      ? new Date(lastSyncedAt).toLocaleTimeString()
+      : null;
+
   return (
     <main className="min-h-screen bg-gray-50 py-8">
       <div className="max-w-2xl mx-auto px-4">
-        {state.kind === 'loading' && (
+        {isOffline && (
           <div
             role="status"
             aria-live="polite"
-            className="rounded-lg bg-white p-6 shadow text-center text-gray-600"
+            className="mb-4 rounded-md border border-amber-300 bg-amber-50 px-4 py-2 text-sm text-amber-800"
+          >
+            You are offline. Booking actions are disabled until your connection
+            returns.
+          </div>
+        )}
+
+        {state.kind === 'loading' && (
+          <div
+            ref={statusRegionRef}
+            tabIndex={-1}
+            role="status"
+            aria-live="polite"
+            className="rounded-lg bg-white p-6 shadow text-center text-gray-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
           >
             Verifying your booking and payment status…
           </div>
@@ -317,10 +383,16 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
 
         {state.kind === 'unauthorized' && (
           <div
+            ref={statusRegionRef}
+            tabIndex={-1}
             role="alert"
-            className="rounded-lg bg-white p-6 shadow text-center"
+            aria-labelledby="booking-unauthorized-heading"
+            className="rounded-lg bg-white p-6 shadow text-center focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
           >
-            <h1 className="text-lg font-semibold text-gray-900">
+            <h1
+              id="booking-unauthorized-heading"
+              className="text-lg font-semibold text-gray-900"
+            >
               You don&apos;t have access to this booking
             </h1>
             <p className="mt-2 text-gray-600">
@@ -332,10 +404,16 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
 
         {state.kind === 'not-found' && (
           <div
+            ref={statusRegionRef}
+            tabIndex={-1}
             role="alert"
-            className="rounded-lg bg-white p-6 shadow text-center"
+            aria-labelledby="booking-not-found-heading"
+            className="rounded-lg bg-white p-6 shadow text-center focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
           >
-            <h1 className="text-lg font-semibold text-gray-900">
+            <h1
+              id="booking-not-found-heading"
+              className="text-lg font-semibold text-gray-900"
+            >
               Booking not found
             </h1>
             <p className="mt-2 text-gray-600">
@@ -347,21 +425,33 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
 
         {state.kind === 'error' && (
           <div
+            ref={statusRegionRef}
+            tabIndex={-1}
             role="alert"
-            className="rounded-lg bg-white p-6 shadow text-center"
+            aria-labelledby="booking-error-heading"
+            aria-describedby="booking-error-description"
+            className="rounded-lg bg-white p-6 shadow text-center focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
           >
-            <h1 className="text-lg font-semibold text-gray-900">
+            <h1
+              id="booking-error-heading"
+              className="text-lg font-semibold text-gray-900"
+            >
               We couldn&apos;t verify your booking
             </h1>
-            <p className="mt-2 text-gray-600">{state.message}</p>
+            <p id="booking-error-description" className="mt-2 text-gray-600">
+              {state.message}
+            </p>
             <p className="mt-2 text-gray-600">
               Your payment may still be processing. Refreshing this page is
               safe and will not charge you again.
             </p>
             <button
+              ref={retryButtonRef}
               type="button"
               onClick={handleRetry}
-              className="mt-4 inline-flex items-center rounded-md bg-blue-600 px-4 py-2 text-white hover:bg-blue-700"
+              disabled={isOffline}
+              aria-disabled={isOffline}
+              className="mt-4 inline-flex items-center rounded-md bg-blue-600 px-4 py-2 text-white hover:bg-blue-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-gray-200 disabled:text-gray-500"
             >
               Retry verification
             </button>
@@ -379,32 +469,65 @@ export default function ConfirmationPage({ params }: ConfirmationPageProps) {
                 Reconnecting and refreshing your booking status…
               </div>
             )}
-            <BookingConfirmationPage
-              bookingId={state.data.bookingId}
-              status={state.data.status}
-              paymentStatus={state.data.paymentStatus}
-              escrowStatus={state.data.escrowStatus}
-              onRetry={handleRetry}
-            />
+            {isStale && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="mb-4 rounded-md border border-amber-300 bg-amber-50 px-4 py-2 text-sm text-amber-800"
+              >
+                Showing the last known booking status
+                {lastSyncedLabel ? ` from ${lastSyncedLabel}` : ''}. This
+                information may be out of date.
+              </div>
+            )}
+            <div
+              ref={statusRegionRef}
+              tabIndex={-1}
+              className="focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+            >
+              <BookingConfirmationPage
+                bookingId={state.data.bookingId}
+                status={state.data.status}
+                paymentStatus={state.data.paymentStatus}
+                escrowStatus={state.data.escrowStatus}
+                onRetry={handleRetry}
+              />
+            </div>
             <section
-              aria-label="Review eligibility"
+              aria-labelledby="booking-review-heading"
               className="mt-6 rounded-lg bg-white p-6 shadow"
             >
-              <h2 className="text-base font-semibold text-gray-900">
+              <h2
+                id="booking-review-heading"
+                className="text-base font-semibold text-gray-900"
+              >
                 Reviews
               </h2>
               <p className="mt-2 text-sm text-gray-600">
                 {reviewEligibilityMessage(state.data.reviewEligibility)}
               </p>
               {state.data.reviewEligibility?.eligible ? (
-                <a
-                  href={`/booking/${encodeURIComponent(
-                    state.data.bookingId,
-                  )}/review`}
-                  className="mt-4 inline-flex items-center rounded-md bg-blue-600 px-4 py-2 text-white hover:bg-blue-700"
-                >
-                  Leave a review
-                </a>
+                isOffline ? (
+                  <button
+                    type="button"
+                    disabled
+                    aria-disabled="true"
+                    className="mt-4 inline-flex cursor-not-allowed items-center rounded-md bg-gray-200 px-4 py-2 text-gray-500"
+                  >
+                    Leave a review (unavailable offline)
+                  </button>
+                ) : (
+                  <a
+                    ref={reviewLinkRef}
+                    href={`/booking/${encodeURIComponent(
+                      state.data.bookingId,
+                    )}/review`}
+                    onKeyDown={handleReviewKeyDown}
+                    className="mt-4 inline-flex items-center rounded-md bg-blue-600 px-4 py-2 text-white hover:bg-blue-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
+                  >
+                    Leave a review
+                  </a>
+                )
               ) : (
                 <button
                   type="button"

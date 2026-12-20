@@ -306,9 +306,9 @@ export default function SearchPage() {
     <main id="main-content" className="min-h-screen bg-gray-50 dark:bg-gray-950">
 
       {/* ── Header ────────────────────────────────────────────────────────── */}
-      <header className="bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-800 px-6 py-4">
+      <header className="bg-white dark:bg-gray-900 border-b border-gray-200 dark:border-gray-800 px-4 sm:px-6 py-4">
         <div className="max-w-7xl mx-auto">
-          <h1 className="text-2xl font-bold text-gray-900 dark:text-white mb-4">
+          <h1 className="text-xl sm:text-2xl font-bold text-gray-900 dark:text-white mb-4">
             Find your next stay
           </h1>
 
@@ -340,7 +340,7 @@ export default function SearchPage() {
         </div>
       </header>
 
-      <div className="max-w-7xl mx-auto px-6 py-6">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6">
 
         {/* ── Toolbar ───────────────────────────────────────────────────────── */}
         <div className="mb-4 flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3">
@@ -348,7 +348,7 @@ export default function SearchPage() {
             {statusMessage}
           </p>
 
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap min-w-0">
             {/* Near me */}
             <button
               type="button"
@@ -358,7 +358,7 @@ export default function SearchPage() {
               className="px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg text-sm
                 font-medium flex items-center gap-1.5 bg-white dark:bg-gray-900
                 hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-50 transition
-                focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                whitespace-nowrap focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               {geoLoading
                 ? <Loader2 size={14} className="animate-spin text-blue-600" aria-hidden="true" />
@@ -376,13 +376,13 @@ export default function SearchPage() {
             <div
               role="group"
               aria-label="View mode"
-              className="flex rounded-lg border border-gray-300 dark:border-gray-600 overflow-hidden"
+              className="flex rounded-lg border border-gray-300 dark:border-gray-600 overflow-hidden flex-shrink-0"
             >
               <button
                 type="button"
                 onClick={() => setShowMap(false)}
                 aria-pressed={!showMap}
-                className={`px-4 py-2 text-sm font-medium transition
+                className={`px-4 py-2 text-sm font-medium whitespace-nowrap transition
                   focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500
                   ${!showMap
                     ? 'bg-blue-600 text-white'
@@ -395,7 +395,7 @@ export default function SearchPage() {
                 type="button"
                 onClick={() => setShowMap(true)}
                 aria-pressed={showMap}
-                className={`px-4 py-2 text-sm font-medium border-l border-gray-300 dark:border-gray-600 transition
+                className={`px-4 py-2 text-sm font-medium whitespace-nowrap border-l border-gray-300 dark:border-gray-600 transition
                   focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500
                   ${showMap
                     ? 'bg-blue-600 text-white'
@@ -448,14 +448,16 @@ export default function SearchPage() {
             open={mapPanelOpen}
             onToggle={() => setMapPanelOpen((v) => !v)}
           >
-            <PropertyMap
-              properties={displayResults as any[]}
-              selectedPropertyId={selectedPropertyId}
-              onSelectProperty={handleSelectProperty}
-              onPropertyClick={(id) => { router.push(`/property/${id}`); }}
-              onBoundsChanged={handleBoundsChanged}
-              onUserLocation={handleUserLocation}
-            />
+            <div className="w-full min-w-0 overflow-hidden rounded-lg">
+              <PropertyMap
+                properties={displayResults as any[]}
+                selectedPropertyId={selectedPropertyId}
+                onSelectProperty={handleSelectProperty}
+                onPropertyClick={(id) => { router.push(`/property/${id}`); }}
+                onBoundsChanged={handleBoundsChanged}
+                onUserLocation={handleUserLocation}
+              />
+            </div>
           </ResponsiveDisclosure>
         )}
 
@@ -473,10 +475,10 @@ export default function SearchPage() {
         )}
 
         {/* ── Content grid ──────────────────────────────────────────────────── */}
-        <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
+        <div className="grid grid-cols-1 lg:grid-cols-4 gap-6 min-w-0">
 
           {/* Sidebar — collapses into a disclosure on mobile */}
-          <aside className="lg:col-span-1">
+          <aside className="lg:col-span-1 min-w-0">
             <ResponsiveDisclosure
               title="Filters"
               icon={<SlidersHorizontal size={16} aria-hidden="true" />}
@@ -488,7 +490,7 @@ export default function SearchPage() {
           </aside>
 
           {/* Results */}
-          <div className="lg:col-span-3 space-y-6">
+          <div className="lg:col-span-3 space-y-6 min-w-0">
 
             {/* Zero-result suggestions — only for a confirmed empty result,
                 never while loading or after a failure. */}
@@ -516,7 +518,7 @@ export default function SearchPage() {
                 <button
                   type="button"
                   onClick={loadMore}
-                  className="inline-flex items-center gap-2 px-6 py-2.5 rounded-lg border
+                  className="inline-flex items-center justify-center gap-2 w-full sm:w-auto px-6 py-2.5 rounded-lg border
                     border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-900
                     text-sm font-medium text-gray-700 dark:text-gray-300
                     hover:bg-gray-50 dark:hover:bg-gray-800 transition

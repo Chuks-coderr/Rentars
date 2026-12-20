@@ -125,6 +125,48 @@ export const Modal = React.forwardRef<HTMLDivElement, ModalProps>(
       };
     }, [open]);
 
+    // Mark the rest of the document as inert/aria-hidden while the modal is
+    // open so assistive technology and keyboard users cannot reach background
+    // content. The dialog is rendered in place, so we hide its siblings at
+    // each ancestor level rather than the dialog itself.
+    React.useEffect(() => {
+      if (!open) return;
+      const dialogElement = dialogRef.current;
+      if (!dialogElement) return;
+
+      const hidden: Array<{ el: Element; ariaHidden: string | null; inert: boolean }> = [];
+      let node: Element | null = dialogElement;
+      while (node && node.parentElement) {
+        const parent: Element = node.parentElement;
+        for (const sibling of Array.from(parent.children)) {
+          if (sibling === node) continue;
+          if (sibling.getAttribute('aria-hidden') === 'true') continue;
+          hidden.push({
+            el: sibling,
+            ariaHidden: sibling.getAttribute('aria-hidden'),
+            inert: sibling.hasAttribute('inert'),
+          });
+          sibling.setAttribute('aria-hidden', 'true');
+          sibling.setAttribute('inert', '');
+        }
+        node = parent;
+      }
+
+      return () => {
+        for (const entry of hidden) {
+          if (entry.ariaHidden === null) {
+            entry.el.removeAttribute('aria-hidden');
+          } else {
+            entry.el.setAttribute('aria-hidden', entry.ariaHidden);
+          }
+          if (!entry.inert) {
+            entry.el.removeAttribute('inert');
+          }
+        }
+      };
+    }, [open]);
+=======
+
     // Focus management: move focus into the dialog on open and trap Tab
     // within the dialog. Focusable elements are queried on each keydown so
     // dynamically added controls (e.g. validation errors, new steps) are
@@ -153,6 +195,7 @@ export const Modal = React.forwardRef<HTMLDivElement, ModalProps>(
 
       const handleKeyDown = (e: KeyboardEvent) => {
         if (e.key === 'Escape') {
+          e.preventDefault();
           e.stopPropagation();
           requestClose();
           return;
@@ -236,6 +279,7 @@ export const Modal = React.forwardRef<HTMLDivElement, ModalProps>(
           aria-modal="true"
           aria-labelledby={titleId}
           aria-describedby={describedBy}
+          tabIndex={-1}
           className={cn(
             'fixed inset-0 z-50 flex items-center justify-center p-4',
             className
@@ -309,7 +353,7 @@ export const ModalContent = React.forwardRef<HTMLDivElement, ModalContentProps>(
     return (
       <div
         ref={ref}
-        id={context?.descriptionId}
+        id={props.id ?? context?.descriptionId}
         className={cn('p-6 space-y-4', className)}
         {...props}
       />

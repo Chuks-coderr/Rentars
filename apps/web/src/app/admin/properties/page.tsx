@@ -1,8 +1,9 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Modal } from '@/components/ui/modal';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
 
@@ -49,6 +50,13 @@ export default function AdminPropertiesPage() {
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConfirmAction | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
+  const [bulkDialogOpen, setBulkDialogOpen] = useState(false);
+  const [pendingBulkAction, setPendingBulkAction] = useState<BulkAction | null>(null);
+  const reasonInputRef = useRef<HTMLInputElement | null>(null);
+  const bulkErrorRef = useRef<HTMLParagraphElement | null>(null);
+  const bulkResultsRef = useRef<HTMLDivElement | null>(null);
+  const confirmErrorRef = useRef<HTMLParagraphElement | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
 
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [moderationFilter, setModerationFilter] = useState<string>('all');
@@ -114,6 +122,13 @@ export default function AdminPropertiesPage() {
     setSelected(next);
   };
 
+  const openBulkDialog = (action: BulkAction) => {
+    setPendingBulkAction(action);
+    setBulkError(null);
+    setBulkResults(null);
+    setBulkDialogOpen(true);
+  };
+
   const handleBulkAction = async (action: BulkAction) => {
     setBulkError(null);
     setBulkResults(null);
@@ -160,23 +175,42 @@ export default function AdminPropertiesPage() {
   const handleAction = async () => {
     if (!confirm) return;
     setActionLoading(true);
+    setConfirmError(null);
     try {
       const res = await fetch(`${API_URL}/api/v1/admin/properties/${confirm.propertyId}/${confirm.action}`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
       if (!res.ok) {
-        setError('Action failed');
+        setConfirmError('Action failed. Please retry.');
         return;
       }
       setConfirm(null);
       fetchProperties(statusFilter, moderationFilter, search);
     } catch {
-      setError('Action failed');
+      setConfirmError('Action failed. Please retry.');
     } finally {
       setActionLoading(false);
     }
   };
+
+  useEffect(() => {
+    if (bulkDialogOpen && !bulkLoading) {
+      reasonInputRef.current?.focus();
+    }
+  }, [bulkDialogOpen, bulkLoading]);
+
+  useEffect(() => {
+    if (bulkError) bulkErrorRef.current?.focus();
+  }, [bulkError]);
+
+  useEffect(() => {
+    if (bulkResults) bulkResultsRef.current?.focus();
+  }, [bulkResults]);
+
+  useEffect(() => {
+    if (confirmError) confirmErrorRef.current?.focus();
+  }, [confirmError]);
 
   if (loading) return <p className="text-gray-500">Loading properties...</p>;
   if (error) return <p className="text-red-500">{error}</p>;
@@ -253,7 +287,7 @@ export default function AdminPropertiesPage() {
           </div>
           <Button
             size="sm"
-            onClick={() => handleBulkAction('approve')}
+            onClick={() => openBulkDialog('approve')}
             disabled={bulkLoading || selectedIds.length === 0}
           >
             {bulkLoading ? 'Processing…' : `Approve selected (${selectedIds.length})`}
@@ -261,17 +295,21 @@ export default function AdminPropertiesPage() {
           <Button
             size="sm"
             variant="destructive"
-            onClick={() => handleBulkAction('reject')}
+            onClick={() => openBulkDialog('reject')}
             disabled={bulkLoading || selectedIds.length === 0}
           >
             {bulkLoading ? 'Processing…' : `Reject selected (${selectedIds.length})`}
           </Button>
         </div>
 
-        {bulkError && <p className="text-sm text-red-600">{bulkError}</p>}
+        {bulkError && (
+          <p ref={bulkErrorRef} role="alert" tabIndex={-1} className="text-sm text-red-600">
+            {bulkError}
+          </p>
+        )}
 
         {bulkResults && (
-          <div className="border-t border-gray-100 pt-3">
+          <div ref={bulkResultsRef} role="status" aria-live="polite" tabIndex={-1} className="border-t border-gray-100 pt-3">
             <h2 className="text-sm font-semibold text-gray-900 mb-2">Bulk results</h2>
             <ul className="space-y-1 text-sm">
               {bulkResults.map((r) => (
@@ -354,35 +392,135 @@ export default function AdminPropertiesPage() {
         </table>
       </div>
 
-      {confirm && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="confirm-dialog-title"
-          className="fixed inset-0 bg-black/40 flex items-center justify-center z-50"
-        >
-          <div className="bg-white rounded-lg p-6 max-w-sm w-full shadow-xl">
-            <h2 id="confirm-dialog-title" className="text-lg font-semibold mb-2">
-              Confirm {confirm.action}
-            </h2>
-            <p className="text-gray-600 mb-4">
-              Are you sure you want to {confirm.action} this property?
+      <Modal
+        open={Boolean(confirm)}
+        onClose={() => {
+          if (!actionLoading) {
+            setConfirm(null);
+            setConfirmError(null);
+          }
+        }}
+        title={confirm ? `Confirm ${confirm.action}` : 'Confirm action'}
+        description={
+          confirm
+            ? `Are you sure you want to ${confirm.action} this property?`
+            : undefined
+        }
+        closeOnEscape={!actionLoading}
+        closeOnBackdropClick={!actionLoading}
+        initialFocusRef={confirmErrorRef}
+      >
+        {confirmError && (
+          <p ref={confirmErrorRef} role="alert" tabIndex={-1} className="text-sm text-red-600 mb-3">
+            {confirmError}
+          </p>
+        )}
+        <div className="flex gap-3 justify-end">
+          <Button
+            variant="outline"
+            onClick={() => {
+              setConfirm(null);
+              setConfirmError(null);
+            }}
+            disabled={actionLoading}
+          >
+            Cancel
+          </Button>
+          <Button
+            variant={confirm?.action === 'suspend' ? 'destructive' : 'default'}
+            onClick={handleAction}
+            disabled={actionLoading}
+          >
+            {actionLoading ? 'Processing…' : confirm?.action === 'suspend' ? 'Suspend' : 'Activate'}
+          </Button>
+        </div>
+      </Modal>
+
+      <Modal
+        open={bulkDialogOpen}
+        onClose={() => {
+          if (!bulkLoading) setBulkDialogOpen(false);
+        }}
+        title={
+          pendingBulkAction === 'reject'
+            ? `Reject selected properties (${selectedIds.length})`
+            : `Approve selected properties (${selectedIds.length})`
+        }
+        description="A reason is required for moderation changes. Results are reported per property."
+        closeOnEscape={!bulkLoading}
+        closeOnBackdropClick={!bulkLoading}
+        initialFocusRef={reasonInputRef}
+      >
+        <div className="space-y-3">
+          <div className="flex flex-col gap-1">
+            <label htmlFor="bulk-dialog-reason" className="text-xs font-medium text-gray-500 uppercase">
+              Reason (required)
+            </label>
+            <input
+              id="bulk-dialog-reason"
+              ref={reasonInputRef}
+              type="text"
+              className="border border-gray-300 rounded-md px-2 py-1 text-sm"
+              placeholder="Reason for moderation change"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              aria-required="true"
+              aria-invalid={bulkError ? true : undefined}
+              aria-describedby={bulkError ? 'bulk-dialog-error' : undefined}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && pendingBulkAction && !bulkLoading) {
+                  e.preventDefault();
+                  handleBulkAction(pendingBulkAction);
+                }
+              }}
+            />
+          </div>
+
+          {bulkError && (
+            <p id="bulk-dialog-error" ref={bulkErrorRef} role="alert" tabIndex={-1} className="text-sm text-red-600">
+              {bulkError}
             </p>
-            <div className="flex gap-3 justify-end">
-              <Button variant="outline" onClick={() => setConfirm(null)} disabled={actionLoading}>
-                Cancel
-              </Button>
-              <Button
-                variant={confirm.action === 'suspend' ? 'destructive' : 'default'}
-                onClick={handleAction}
-                disabled={actionLoading}
-              >
-                {actionLoading ? 'Processing…' : confirm.action === 'suspend' ? 'Suspend' : 'Activate'}
-              </Button>
+          )}
+
+          {bulkResults && (
+            <div ref={bulkResultsRef} role="status" aria-live="polite" tabIndex={-1}>
+              <h3 className="text-sm font-semibold text-gray-900 mb-2">Bulk results</h3>
+              <ul className="space-y-1 text-sm">
+                {bulkResults.map((r) => (
+                  <li key={r.id} className={r.success ? 'text-green-700' : 'text-red-600'}>
+                    {r.success ? 'Applied' : 'Not applied'} — {r.id}
+                    {r.error ? `: ${r.error}` : ''}
+                    {!r.success && r.code === 'STALE_VERSION' ? ' (listing changed since it was loaded; reload and retry)' : ''}
+                  </li>
+                ))}
+              </ul>
             </div>
+          )}
+
+          <div className="flex gap-3 justify-end">
+            <Button
+              variant="outline"
+              onClick={() => setBulkDialogOpen(false)}
+              disabled={bulkLoading}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant={pendingBulkAction === 'reject' ? 'destructive' : 'default'}
+              onClick={() => {
+                if (pendingBulkAction) handleBulkAction(pendingBulkAction);
+              }}
+              disabled={bulkLoading}
+            >
+              {bulkLoading
+                ? 'Processing…'
+                : pendingBulkAction === 'reject'
+                  ? 'Reject selected'
+                  : 'Approve selected'}
+            </Button>
           </div>
         </div>
-      )}
+      </Modal>
     </div>
   );
 }

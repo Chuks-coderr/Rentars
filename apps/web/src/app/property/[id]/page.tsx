@@ -27,7 +27,10 @@ import type { Property } from '@/types/property';
  *   wide    > 1024px  — three columns; gallery, calendar and sticky summary rail.
  *
  * The page shell below enforces `overflow-x-hidden` and `min-w-0` so no child can
- * introduce horizontal scrolling at narrow widths.
+ * introduce horizontal scrolling at narrow widths. It also reserves bottom padding
+ * on narrow viewports so the sticky booking CTA never covers the last piece of
+ * content, and exposes the responsive contract to children via data attributes
+ * that the visual-regression stories key off.
  */
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
@@ -261,7 +264,11 @@ export default async function PropertyPage({
   };
 
   return (
-    <div className="w-full min-w-0 overflow-x-hidden">
+    <div
+      className="w-full min-w-0 overflow-x-hidden pb-24 sm:pb-0"
+      data-responsive-page="property-detail"
+      data-responsive-breakpoints="narrow:640,medium:1024"
+    >
       <script
         type="application/ld+json"
         // eslint-disable-next-line react/no-danger
@@ -274,6 +281,8 @@ export default async function PropertyPage({
           - medium:  two-column grid.
           - wide:    three-column grid with a sticky summary rail.
         It must never exceed the viewport width (no horizontal scrolling).
+        The `pb-24 sm:pb-0` shell padding keeps the sticky narrow-viewport
+        booking CTA from covering the final content block.
       */}
       <PropertyDetail property={property} />
     </div>

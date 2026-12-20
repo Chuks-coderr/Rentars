@@ -15,9 +15,16 @@ function applyTheme(theme: string) {
 }
 
 /**
- * Documented responsive breakpoints (Issue 103).
+ * Documented responsive breakpoints (Issue 1193).
  * Keep these in sync with `apps/web/tailwind.config.*` and the visual
  * regression fixtures under `tests/visual/`.
+ *
+ * - narrowMobile (320px): smallest supported width; no horizontal scroll,
+ *   primary booking/listing actions stay reachable.
+ * - mobile (375px): typical phone; secondary summaries collapse into
+ *   accessible disclosures.
+ * - mediumTablet (768px): two-column layouts for calendar/map/summary.
+ * - wideDesktop (1280px): full hierarchy with side-by-side panels.
  */
 const VIEWPORTS = {
   narrowMobile: {
@@ -41,6 +48,20 @@ const VIEWPORTS = {
     type: 'desktop' as const,
   },
 };
+
+/**
+ * Representative stories that must pass the automated contrast check in
+ * both light and dark themes (Issue 1194). Stories can also opt in
+ * individually via `parameters.contrastCheck`.
+ */
+const CONTRAST_CHECK_STORIES = [
+  'design-system-statuses',
+  'booking-status',
+  'blockchain-status',
+  'form-errors',
+  'map-markers',
+];
+=======
 
 /**
  * Minimal WCAG contrast helpers used by the contrast-check decorator
@@ -116,7 +137,7 @@ function runContrastCheck(root: HTMLElement, theme: string) {
   const targets = root.querySelectorAll<HTMLElement>('[data-contrast-check]');
   if (targets.length === 0) return;
 
-  const minRatio = Number(
+  const defaultMinRatio = Number(
     root.getAttribute('data-contrast-min') ??
       targets[0]?.getAttribute('data-contrast-min') ??
       '4.5',
@@ -128,6 +149,9 @@ function runContrastCheck(root: HTMLElement, theme: string) {
     const fg = parseColor(style.color);
     const bg = resolveBackground(el);
     if (!fg || !bg) return;
+    // Non-text controls (icons, markers, focus rings) can opt into the
+    // 3:1 non-text target via `data-contrast-min`.
+    const minRatio = Number(el.getAttribute('data-contrast-min') ?? defaultMinRatio);
     const ratio = contrastRatio(fg, bg);
     if (ratio < minRatio) {
       failures.push(
@@ -144,6 +168,23 @@ function runContrastCheck(root: HTMLElement, theme: string) {
     throw new Error(
       `Contrast check failed in ${theme} theme:\n${failures.join('\n')}`,
     );
+  }
+}
+
+/**
+ * Runs the contrast check in both light and dark themes for a story,
+ * restoring the active theme afterwards. Throws on the first failing theme
+ * so contrast regressions fail the story instead of only logging.
+ */
+function runContrastCheckBothThemes(root: HTMLElement, activeTheme: string) {
+  const themes = ['light', 'dark'];
+  try {
+    for (const theme of themes) {
+      applyTheme(theme);
+      runContrastCheck(root, theme);
+    }
+  } finally {
+    applyTheme(activeTheme);
   }
 }
 
@@ -169,21 +210,30 @@ const preview: Preview = {
       const theme = context.globals.theme ?? 'light';
       applyTheme(theme);
 
-      // Contrast-check decorator (Issue 104): runs after render for stories
-      // that opt in via `data-contrast-check` attributes.
+      // Contrast-check decorator (Issue 1194): runs after render for stories
+      // that opt in via `data-contrast-check` attributes, or that are listed
+      // as representative stories. Both themes are validated so regressions
+      // fail loudly.
+      const storyId = `${context.title ?? ''} ${context.name ?? ''}`
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-');
+      const isRepresentative = CONTRAST_CHECK_STORIES.some((id) =>
+        storyId.includes(id),
+      );
       const shouldCheck =
         context.parameters?.contrastCheck === true ||
-        context.parameters?.contrastCheck?.enabled === true;
+        context.parameters?.contrastCheck?.enabled === true ||
+        isRepresentative;
 
       if (shouldCheck && typeof window !== 'undefined') {
         // Defer until after paint so computed styles reflect the theme.
         window.requestAnimationFrame(() => {
           try {
-            runContrastCheck(document.body, theme);
+            runContrastCheckBothThemes(document.body, theme);
           } catch (err) {
-            // Surface in the Storybook UI without breaking unrelated stories.
             // eslint-disable-next-line no-console
             console.error(err);
+            throw err;
           }
         });
       }

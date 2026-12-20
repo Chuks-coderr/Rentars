@@ -13,26 +13,30 @@ export const formStyles = {
   formGroup: 'mb-4 sm:mb-6',
   label: 'block text-sm font-semibold text-gray-700 mb-2',
   input:
-    'w-full min-w-0 px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-focus focus:border-focus',
+    'w-full min-w-0 px-3 sm:px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:border-focus',
   inputError:
-    'w-full min-w-0 px-4 py-2 border border-error rounded-lg focus:outline-none focus:ring-2 focus:ring-error focus:border-error bg-error-subtle',
+    'w-full min-w-0 px-3 sm:px-4 py-2 border border-error rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-error focus-visible:border-error bg-error-subtle',
   textarea:
-    'w-full min-w-0 px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-focus focus:border-focus resize-none',
+    'w-full min-w-0 px-3 sm:px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:border-focus resize-none',
   textareaError:
-    'w-full min-w-0 px-4 py-2 border border-error rounded-lg focus:outline-none focus:ring-2 focus:ring-error focus:border-error bg-error-subtle resize-none',
+    'w-full min-w-0 px-3 sm:px-4 py-2 border border-error rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-error focus-visible:border-error bg-error-subtle resize-none',
   select:
-    'w-full min-w-0 px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-focus focus:border-focus',
+    'w-full min-w-0 px-3 sm:px-4 py-2 border border-gray-300 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:border-focus',
   selectError:
-    'w-full min-w-0 px-4 py-2 border border-error rounded-lg focus:outline-none focus:ring-2 focus:ring-error focus:border-error bg-error-subtle',
+    'w-full min-w-0 px-3 sm:px-4 py-2 border border-error rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-error focus-visible:border-error bg-error-subtle',
   checkbox:
-    'w-4 h-4 shrink-0 rounded border-gray-300 text-blue-600 focus:ring-2 focus:ring-focus',
+    'w-4 h-4 shrink-0 rounded border-gray-300 text-blue-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-focus',
   button:
-    'px-4 sm:px-6 py-2 rounded-lg font-semibold transition min-h-[44px] min-w-[44px] whitespace-normal break-words',
+    'inline-flex items-center justify-center px-3 sm:px-6 py-2 rounded-lg font-semibold transition min-h-[44px] min-w-[44px] max-w-full whitespace-normal break-words text-center focus:outline-none focus-visible:ring-2 focus-visible:ring-focus focus-visible:ring-offset-2',
   buttonPrimary: 'bg-blue-600 text-white hover:bg-blue-700',
   buttonSecondary: 'bg-gray-200 text-gray-800 hover:bg-gray-300',
-  /** Error message paragraph — must always have a matching `id` and `role="alert"`. */
-  error: 'text-error text-sm mt-1',
-  stepIndicator: 'flex gap-2 mb-6 sm:mb-8',
+  /**
+   * Error message paragraph — must always have a matching `id` referenced by
+   * the field's `aria-describedby`, and `role="alert"` so screen readers
+   * announce validation failures. Pair with `formStyles.inputError` etc.
+   */
+  error: 'text-error text-sm mt-1 break-words',
+  stepIndicator: 'flex gap-2 mb-4 sm:mb-8',
   step: 'flex-1 min-w-0 h-2 rounded-full transition',
   stepActive: 'bg-blue-600',
   stepInactive: 'bg-gray-300',

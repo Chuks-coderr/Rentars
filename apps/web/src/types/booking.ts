@@ -53,6 +53,27 @@ export const SEMANTIC_STATUS_LABELS: Record<SemanticStatus, string> = {
 };
 
 /**
+ * Icon name paired with each semantic status. Consumers render the icon
+ * alongside the label so state is never communicated by color alone.
+ */
+export const SEMANTIC_STATUS_ICONS: Record<SemanticStatus, string> = {
+  success: 'check-circle',
+  warning: 'alert-triangle',
+  error: 'x-circle',
+  pending: 'clock',
+  neutral: 'minus-circle',
+};
+
+/** Accessible description for each semantic status (screen-reader text). */
+export const SEMANTIC_STATUS_DESCRIPTIONS: Record<SemanticStatus, string> = {
+  success: 'Completed successfully',
+  warning: 'Needs attention',
+  error: 'Failed or requires action',
+  pending: 'In progress, awaiting confirmation',
+  neutral: 'No longer active',
+};
+
+/**
  * Map a booking status to its semantic status category. Unknown or
  * reconciliation-failure states fall back to `error` so they are never
  * presented as a confirmed success.
@@ -72,6 +93,37 @@ export function bookingStatusToSemantic(status: string): SemanticStatus {
     default:
       return 'warning';
   }
+}
+
+/** Display metadata for a booking status, independent of color. */
+export interface BookingStatusDisplay {
+  /** Raw status normalised to lowercase. */
+  status: string;
+  /** Semantic token category used for color styling. */
+  semantic: SemanticStatus;
+  /** Human-readable label shown next to the icon. */
+  label: string;
+  /** Icon name rendered alongside the label. */
+  icon: string;
+  /** Screen-reader description of the state. */
+  description: string;
+}
+
+/**
+ * Resolve a booking status to its full display metadata (semantic token,
+ * label, icon and description). Unknown statuses fall back to the `warning`
+ * semantic so they are never presented as a confirmed success.
+ */
+export function getBookingStatusDisplay(status: string): BookingStatusDisplay {
+  const normalised = normaliseStatus(status);
+  const semantic = bookingStatusToSemantic(normalised);
+  return {
+    status: normalised,
+    semantic,
+    label: SEMANTIC_STATUS_LABELS[semantic],
+    icon: SEMANTIC_STATUS_ICONS[semantic],
+    description: SEMANTIC_STATUS_DESCRIPTIONS[semantic],
+  };
 }
 
 // ─── Async state ─────────────────────────────────────────────────────────────

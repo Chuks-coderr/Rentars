@@ -208,6 +208,10 @@ export type BlockchainStatusState = 'success' | 'pending' | 'error';
 export interface BlockchainStatusCue {
   /** Semantic token name, e.g. `--color-status-success`. */
   token: string;
+  /** Semantic token for the paired text/foreground color. */
+  textToken: string;
+  /** Semantic token for the paired surface/background color. */
+  surfaceToken: string;
   /** Icon identifier used by the shared icon set. */
   icon: 'check-circle' | 'clock' | 'alert-triangle';
   /** Human-readable label announced to assistive tech and shown in UI. */
@@ -217,16 +221,22 @@ export interface BlockchainStatusCue {
 export const BLOCKCHAIN_STATUS_CUES: Record<BlockchainStatusState, BlockchainStatusCue> = {
   success: {
     token: '--color-status-success',
+    textToken: '--color-status-success-text',
+    surfaceToken: '--color-status-success-surface',
     icon: 'check-circle',
     label: 'Verified',
   },
   pending: {
     token: '--color-status-pending',
+    textToken: '--color-status-pending-text',
+    surfaceToken: '--color-status-pending-surface',
     icon: 'clock',
     label: 'Verification pending',
   },
   error: {
     token: '--color-status-error',
+    textToken: '--color-status-error-text',
+    surfaceToken: '--color-status-error-surface',
     icon: 'alert-triangle',
     label: 'Verification failed',
   },
@@ -272,10 +282,23 @@ function normalizeBlockchainStatus(
   raw: Omit<BlockchainStatus, 'state' | 'cue'> & Partial<Pick<BlockchainStatus, 'state' | 'cue'>>,
 ): BlockchainStatus {
   const state = raw.state ?? deriveBlockchainStatusState(raw);
+  const canonicalCue = BLOCKCHAIN_STATUS_CUES[state];
+  // Always pair the state with the canonical non-color cue (icon + label) and
+  // semantic tokens so status never relies on color alone, even if the backend
+  // payload omits or partially supplies a cue.
+  const cue: BlockchainStatusCue = {
+    ...canonicalCue,
+    ...(raw.cue ?? {}),
+    token: canonicalCue.token,
+    textToken: canonicalCue.textToken,
+    surfaceToken: canonicalCue.surfaceToken,
+    icon: canonicalCue.icon,
+    label: canonicalCue.label,
+  };
   return {
     ...raw,
     state,
-    cue: raw.cue ?? BLOCKCHAIN_STATUS_CUES[state],
+    cue,
   };
 }
 

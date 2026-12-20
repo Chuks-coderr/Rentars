@@ -1,8 +1,9 @@
 'use client';
 
-import { Fragment, useEffect, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Modal } from '@/components/ui/modal';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
 
@@ -81,6 +82,9 @@ export default function AdminDisputesPage() {
   const [actionLoading, setActionLoading] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [evidenceError, setEvidenceError] = useState<string | null>(null);
+  const [noteError, setNoteError] = useState<string | null>(null);
+  const noteRef = useRef<HTMLTextAreaElement | null>(null);
+  const resolveTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
 
@@ -97,8 +101,21 @@ export default function AdminDisputesPage() {
 
   useEffect(() => { fetchDisputes(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const closeResolveModal = () => {
+    setResolveModal(null);
+    setNoteError(null);
+    // Restore focus to the control that opened the dialog.
+    requestAnimationFrame(() => resolveTriggerRef.current?.focus());
+  };
+
   const handleResolve = async () => {
-    if (!resolveModal || !resolutionNote.trim()) return;
+    if (!resolveModal) return;
+    if (!resolutionNote.trim()) {
+      setNoteError('Decision reasoning is required to resolve a dispute.');
+      noteRef.current?.focus();
+      return;
+    }
+    setNoteError(null);
     setActionLoading(true);
     try {
       const response = await fetch(
@@ -120,12 +137,14 @@ export default function AdminDisputesPage() {
         const body = await response.json().catch(() => null);
         throw new Error(body?.error?.message || 'Failed to resolve');
       }
-      setResolveModal(null);
+      closeResolveModal();
       setResolutionNote('');
       setPaymentConsequence('none');
       fetchDisputes();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to resolve dispute');
+      const message = err instanceof Error ? err.message : 'Failed to resolve dispute';
+      setNoteError(message);
+      noteRef.current?.focus();
     } finally {
       setActionLoading(false);
     }
@@ -203,7 +222,12 @@ export default function AdminDisputesPage() {
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() => setResolveModal({ disputeId: d.id })}
+                      ref={resolveTriggerRef}
+                      aria-haspopup="dialog"
+                      onClick={() => {
+                        setNoteError(null);
+                        setResolveModal({ disputeId: d.id });
+                      }}
                     >
                       Resolve
                     </Button>
@@ -222,80 +246,105 @@ export default function AdminDisputesPage() {
         </p>
       )}
 
-      {resolveModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="resolve-dialog-title"
-          className="fixed inset-0 bg-black/40 flex items-center justify-center z-50"
+      <Modal
+        open={resolveModal !== null}
+        onClose={closeResolveModal}
+        title="Resolve Dispute"
+        description="Record the resolution decision for this dispute. Financial settlement is processed and verified separately."
+        initialFocusRef={noteRef}
+        closeOnBackdropClick={!actionLoading}
+        closeOnEscape={!actionLoading}
+      >
+        <form
+          className="space-y-4"
+          noValidate
+          onSubmit={(e) => {
+            e.preventDefault();
+            handleResolve();
+          }}
         >
-          <div className="bg-white rounded-lg p-6 max-w-md w-full shadow-xl space-y-4">
-            <h2 id="resolve-dialog-title" className="text-lg font-semibold">Resolve Dispute</h2>
-
-            <div>
-              <label htmlFor="outcome" className="block text-sm font-medium text-gray-700 mb-1">
-                Outcome
-              </label>
-              <select
-                id="outcome"
-                className="w-full border border-gray-300 rounded-md px-3 py-2 text-sm"
-                value={outcome}
-                onChange={(e) => setOutcome(e.target.value as typeof outcome)}
-              >
-                <option value="release_to_host">Release to host</option>
-                <option value="refund_tenant">Refund tenant</option>
-                <option value="split">Split</option>
-              </select>
-            </div>
-
-            <div>
-              <label htmlFor="payment-consequence" className="block text-sm font-medium text-gray-700 mb-1">
-                Payment consequence
-              </label>
-              <select
-                id="payment-consequence"
-                className="w-full border border-gray-300 rounded-md px-3 py-2 text-sm"
-                value={paymentConsequence}
-                onChange={(e) => setPaymentConsequence(e.target.value as typeof paymentConsequence)}
-              >
-                <option value="none">No payment action</option>
-                <option value="refund">Refund tenant</option>
-                <option value="release">Release to host</option>
-                <option value="split">Split</option>
-              </select>
-              <p className="mt-1 text-xs text-gray-500">
-                The decision is recorded first; settlement is processed and verified separately.
-              </p>
-            </div>
-
-            <div>
-              <label htmlFor="resolution-note" className="block text-sm font-medium text-gray-700 mb-1">
-                Decision Reasoning <span className="text-red-500">*</span>
-              </label>
-              <textarea
-                id="resolution-note"
-                rows={4}
-                className="w-full border border-gray-300 rounded-md px-3 py-2 text-sm resize-none"
-                placeholder="Explain the resolution decision..."
-                value={resolutionNote}
-                onChange={(e) => setResolutionNote(e.target.value)}
-              />
-            </div>
-
-            <div className="flex gap-3 justify-end">
-              <Button variant="outline" onClick={() => setResolveModal(null)} disabled={actionLoading}>
-                Cancel
-              </Button>
-              <Button
-                onClick={handleResolve}
-                disabled={actionLoading || !resolutionNote.trim()}
-              >
-                {actionLoading ? 'Resolving…' : 'Resolve Dispute'}
-              </Button>
-            </div>
+          <div>
+            <label htmlFor="outcome" className="block text-sm font-medium text-gray-700 mb-1">
+              Outcome
+            </label>
+            <select
+              id="outcome"
+              className="w-full border border-gray-300 rounded-md px-3 py-2 text-sm"
+              value={outcome}
+              onChange={(e) => setOutcome(e.target.value as typeof outcome)}
+            >
+              <option value="release_to_host">Release to host</option>
+              <option value="refund_tenant">Refund tenant</option>
+              <option value="split">Split</option>
+            </select>
           </div>
-        </div>
-      )}
+
+          <div>
+            <label htmlFor="payment-consequence" className="block text-sm font-medium text-gray-700 mb-1">
+              Payment consequence
+            </label>
+            <select
+              id="payment-consequence"
+              className="w-full border border-gray-300 rounded-md px-3 py-2 text-sm"
+              aria-describedby="payment-consequence-help"
+              value={paymentConsequence}
+              onChange={(e) => setPaymentConsequence(e.target.value as typeof paymentConsequence)}
+            >
+              <option value="none">No payment action</option>
+              <option value="refund">Refund tenant</option>
+              <option value="release">Release to host</option>
+              <option value="split">Split</option>
+            </select>
+            <p id="payment-consequence-help" className="mt-1 text-xs text-gray-500">
+              The decision is recorded first; settlement is processed and verified separately.
+            </p>
+          </div>
+
+          <div>
+            <label htmlFor="resolution-note" className="block text-sm font-medium text-gray-700 mb-1">
+              Decision Reasoning <span className="text-red-500" aria-hidden="true">*</span>
+              <span className="sr-only">(required)</span>
+            </label>
+            <textarea
+              id="resolution-note"
+              ref={noteRef}
+              rows={4}
+              required
+              aria-required="true"
+              aria-invalid={noteError ? 'true' : undefined}
+              aria-describedby={noteError ? 'resolution-note-error' : undefined}
+              className={`w-full border rounded-md px-3 py-2 text-sm resize-none ${
+                noteError ? 'border-red-500' : 'border-gray-300'
+              }`}
+              placeholder="Explain the resolution decision..."
+              value={resolutionNote}
+              onChange={(e) => {
+                setResolutionNote(e.target.value);
+                if (noteError) setNoteError(null);
+              }}
+            />
+            {noteError && (
+              <p id="resolution-note-error" role="alert" className="mt-1 text-xs text-red-600">
+                {noteError}
+              </p>
+            )}
+          </div>
+
+          <div className="flex gap-3 justify-end">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={closeResolveModal}
+              disabled={actionLoading}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" disabled={actionLoading}>
+              {actionLoading ? 'Resolving…' : 'Resolve Dispute'}
+            </Button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

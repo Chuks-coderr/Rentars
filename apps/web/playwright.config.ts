@@ -39,6 +39,23 @@ export default defineConfig({
       caret: 'hide',
     },
   },
+  // Keyboard and touch interaction checks (focus trapping, escape/cancel
+  // semantics, validation focus, step navigation) run against the same
+  // responsive projects as the visual regression suite. The timeout is
+  // generous enough for multi-step flows on emulated touch devices.
+  timeout: 60_000,
+  expect: {
+    timeout: 10_000,
+    toHaveScreenshot: {
+      // Ignore anti-aliasing differences between platforms
+      threshold: 0.2,
+      // Fail on any material layout change rather than only large ones
+      maxDiffPixelRatio: 0.01,
+      // Stabilise animations before capturing
+      animations: 'disabled',
+      caret: 'hide',
+    },
+  },
   projects: [
     // Required CI coverage: Chromium desktop + mobile viewports.
     {
@@ -56,9 +73,11 @@ export default defineConfig({
     // Documented responsive breakpoints used by the visual regression suite.
     // Each project pins a viewport so snapshots are captured at the exact
     // widths documented for property detail, search, booking and host
-    // listing pages.
+    // listing pages. The same projects also run the keyboard/touch
+    // interaction specs (e2e/responsive and e2e/keyboard).
     {
       name: 'responsive-narrow',
+      testMatch: /(responsive|keyboard).*\.spec\.ts/,
       use: {
         ...devices['Desktop Chrome'],
         viewport: { width: 375, height: 812 },
@@ -68,6 +87,7 @@ export default defineConfig({
     },
     {
       name: 'responsive-medium',
+      testMatch: /(responsive|keyboard).*\.spec\.ts/,
       use: {
         ...devices['Desktop Chrome'],
         viewport: { width: 768, height: 1024 },
@@ -76,6 +96,7 @@ export default defineConfig({
     },
     {
       name: 'responsive-wide',
+      testMatch: /(responsive|keyboard).*\.spec\.ts/,
       use: {
         ...devices['Desktop Chrome'],
         viewport: { width: 1440, height: 900 },

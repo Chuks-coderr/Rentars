@@ -98,6 +98,39 @@
       color: #9ca3af;
       margin-top: 0.5rem;
     }
+    .update-banner {
+      display: none;
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      align-items: center;
+      justify-content: center;
+      gap: 0.75rem;
+      padding: 0.75rem 1rem;
+      background: #111827;
+      color: #f9fafb;
+      font-size: 0.85rem;
+      z-index: 10;
+    }
+    .update-banner.visible { display: flex; }
+    .update-banner .btn {
+      background: #2563eb;
+      padding: 0.5rem 1rem;
+      min-height: 36px;
+    }
+    .update-banner .btn:hover { background: #1d4ed8; }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
   </style>
 </head>
 <body>
@@ -109,10 +142,11 @@
       and try again — Rentars will reconnect automatically when you're back online.
     </p>
 
-    <div class="notice" role="status" aria-live="polite">
+    <div class="notice" role="status" aria-live="polite" aria-atomic="true">
       <strong>Content may be stale</strong>
       Any page shown from cache was saved earlier and may not reflect the latest
-      bookings, availability, or account activity.
+      bookings, availability, or account activity. Cached pages are marked as
+      stale until you reconnect.
     </div>
 
     <div class="notice privacy" role="note">
@@ -123,14 +157,22 @@
     </div>
 
     <div class="actions">
-      <button class="btn" onclick="window.location.reload()">
+      <button class="btn" type="button" onclick="window.location.reload()">
         Try again
       </button>
-      <button class="btn secondary" disabled aria-disabled="true" title="Unavailable while offline">
+      <button
+        class="btn secondary"
+        type="button"
+        disabled
+        aria-disabled="true"
+        aria-describedby="offline-mutation-note"
+        data-offline-disabled
+        title="Unavailable while offline"
+      >
         Booking actions unavailable offline
       </button>
     </div>
-    <p class="mutation-note">
+    <p class="mutation-note" id="offline-mutation-note" role="status" aria-live="polite">
       Creating, changing, or cancelling bookings is disabled until you're back online.
     </p>
 
@@ -149,6 +191,24 @@
       function showBanner() {
         if (banner) banner.classList.add('visible');
       }
+
+      function setOnlineState(isOnline) {
+        var mutationButtons = document.querySelectorAll('[data-offline-disabled]');
+        for (var i = 0; i < mutationButtons.length; i++) {
+          mutationButtons[i].disabled = !isOnline;
+          mutationButtons[i].setAttribute('aria-disabled', String(!isOnline));
+        }
+        var note = document.getElementById('offline-mutation-note');
+        if (note) {
+          note.textContent = isOnline
+            ? 'You are back online. Booking actions are available again.'
+            : "Creating, changing, or cancelling bookings is disabled until you're back online.";
+        }
+      }
+
+      window.addEventListener('online', function () { setOnlineState(true); });
+      window.addEventListener('offline', function () { setOnlineState(false); });
+      setOnlineState(navigator.onLine !== false);
 
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.addEventListener('message', function (event) {

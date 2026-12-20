@@ -68,11 +68,22 @@
     ],
     "network_only": [
       "/dashboard",
+      "/dashboard/*",
       "/bookings",
+      "/bookings/*",
       "/profile",
+      "/profile/*",
       "/account",
+      "/account/*",
       "/settings",
+      "/settings/*",
       "/api/*"
-    ]
+    ],
+    "authenticated": {
+      "strategy": "network-only",
+      "persist": false,
+      "clear_on": ["logout", "account-switch"]
+    },
+    "offline_fallback": "/offline"
   }
 }

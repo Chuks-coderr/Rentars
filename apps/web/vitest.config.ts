@@ -11,6 +11,10 @@ export default defineConfig({
     include: [
       'src/**/*.{test,spec}.{ts,tsx}',
       'src/tests/**/*.{test,spec}.{ts,tsx}',
+      'src/tests/accessibility/**/*.{test,spec}.{ts,tsx}',
+      'src/tests/contrast/**/*.{test,spec}.{ts,tsx}',
+      'src/tests/offline/**/*.{test,spec}.{ts,tsx}',
+      'src/tests/pwa/**/*.{test,spec}.{ts,tsx}',
     ],
     coverage: {
       provider: 'v8',

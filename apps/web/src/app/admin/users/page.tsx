@@ -1,9 +1,10 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Modal } from '@/components/ui/modal';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3000';
 
@@ -27,6 +28,18 @@ export default function AdminUsersPage() {
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConfirmAction | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const openConfirm = (action: ConfirmAction, trigger: HTMLButtonElement | null) => {
+    triggerRef.current = trigger;
+    setConfirm(action);
+  };
+
+  const closeConfirm = () => {
+    setConfirm(null);
+    // Restore focus to the control that opened the dialog.
+    requestAnimationFrame(() => triggerRef.current?.focus());
+  };
 
   const token = typeof window !== 'undefined' ? localStorage.getItem('token') : null;
 
@@ -51,7 +64,7 @@ export default function AdminUsersPage() {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       });
-      setConfirm(null);
+      closeConfirm();
       fetchUsers();
     } catch {
       setError('Action failed');
@@ -102,7 +115,8 @@ export default function AdminUsersPage() {
                       size="sm"
                       variant="outline"
                       className="text-red-600 border-red-300 hover:bg-red-50"
-                      onClick={() => setConfirm({ userId: u.id, action: 'suspend' })}
+                      aria-label={`Suspend user ${u.email}`}
+                      onClick={(e) => openConfirm({ userId: u.id, action: 'suspend' }, e.currentTarget)}
                     >
                       Suspend
                     </Button>
@@ -111,7 +125,8 @@ export default function AdminUsersPage() {
                       size="sm"
                       variant="outline"
                       className="text-green-600 border-green-300 hover:bg-green-50"
-                      onClick={() => setConfirm({ userId: u.id, action: 'activate' })}
+                      aria-label={`Activate user ${u.email}`}
+                      onClick={(e) => openConfirm({ userId: u.id, action: 'activate' }, e.currentTarget)}
                     >
                       Activate
                     </Button>
@@ -124,35 +139,35 @@ export default function AdminUsersPage() {
       </div>
 
       {/* Confirmation modal */}
-      {confirm && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="confirm-dialog-title"
-          className="fixed inset-0 bg-black/40 flex items-center justify-center z-50"
-        >
-          <div className="bg-white rounded-lg p-6 max-w-sm w-full shadow-xl">
-            <h2 id="confirm-dialog-title" className="text-lg font-semibold mb-2">
-              Confirm {confirm.action}
-            </h2>
-            <p className="text-gray-600 mb-4">
-              Are you sure you want to {confirm.action} this user?
-            </p>
-            <div className="flex gap-3 justify-end">
-              <Button variant="outline" onClick={() => setConfirm(null)} disabled={actionLoading}>
-                Cancel
-              </Button>
-              <Button
-                variant={confirm.action === 'suspend' ? 'destructive' : 'default'}
-                onClick={handleAction}
-                disabled={actionLoading}
-              >
-                {actionLoading ? 'Processing…' : confirm.action === 'suspend' ? 'Suspend' : 'Activate'}
-              </Button>
-            </div>
-          </div>
+      <Modal
+        open={confirm !== null}
+        onClose={closeConfirm}
+        title={confirm ? `Confirm ${confirm.action}` : 'Confirm action'}
+        description={
+          confirm
+            ? `Are you sure you want to ${confirm.action} this user?`
+            : undefined
+        }
+        dismissible={!actionLoading}
+        size="sm"
+      >
+        <div className="flex gap-3 justify-end">
+          <Button variant="outline" onClick={closeConfirm} disabled={actionLoading}>
+            Cancel
+          </Button>
+          <Button
+            variant={confirm?.action === 'suspend' ? 'destructive' : 'default'}
+            onClick={handleAction}
+            disabled={actionLoading}
+          >
+            {actionLoading
+              ? 'Processing…'
+              : confirm?.action === 'suspend'
+                ? 'Suspend'
+                : 'Activate'}
+          </Button>
         </div>
-      )}
+      </Modal>
     </div>
   );
 }
