@@ -11,18 +11,45 @@ import {
 } from '@/services/propertyImage.service.js';
 import type { Response } from 'express';
 
+const GENERIC_UPLOAD_ERROR = 'Invalid image upload';
+const GENERIC_OWNERSHIP_ERROR = 'Forbidden';
+
+function isMulterLimitError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as { name?: unknown }).name;
+  return name === 'MulterError' || name === 'PayloadTooLargeError';
+}
+
+function isImageValidationError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as { name?: unknown }).name;
+  return name === 'ImageValidationError';
+}
+
 export async function uploadImage(req: AuthRequest, res: Response): Promise<void> {
   if (!req.file) {
     res.status(400).json({ error: 'No file provided' });
     return;
   }
 
-  const result = await addPropertyImage(req.params.id, req.userId!, req.file);
-  if (!result.success) {
-    res.status(result.error?.startsWith('Forbidden') ? 403 : 400).json({ error: result.error });
-    return;
+  try {
+    const result = await addPropertyImage(req.params.id, req.userId!, req.file);
+    if (!result.success) {
+      if (result.error?.startsWith('Forbidden')) {
+        res.status(403).json({ error: GENERIC_OWNERSHIP_ERROR });
+        return;
+      }
+      res.status(400).json({ error: GENERIC_UPLOAD_ERROR });
+      return;
+    }
+    res.status(201).json(result.data);
+  } catch (err) {
+    if (isMulterLimitError(err) || isImageValidationError(err)) {
+      res.status(400).json({ error: GENERIC_UPLOAD_ERROR });
+      return;
+    }
+    throw err;
   }
-  res.status(201).json(result.data);
 }
 
 /** Public: approved images only. */

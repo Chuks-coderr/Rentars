@@ -10,6 +10,46 @@ const DEFAULT_LOCALE: Locale = 'en';
 const USDC_DECIMALS = 2;
 
 /**
+ * Resolve a locale (or arbitrary BCP 47 tag) to a valid Intl locale tag,
+ * falling back to the default locale when the input is missing or invalid.
+ */
+function resolveIntlLocale(locale?: string): string {
+  if (!locale) {
+    return DEFAULT_LOCALE;
+  }
+
+  try {
+    // Throws RangeError for structurally invalid tags
+    return Intl.getCanonicalLocales(locale)[0] ?? DEFAULT_LOCALE;
+  } catch {
+    return DEFAULT_LOCALE;
+  }
+}
+
+/**
+ * Pluralize a unit label using Intl.PluralRules so each locale picks the
+ * correct plural category (e.g. "1 night" / "2 nights", "1 noche" / "2 noches").
+ */
+function formatUnitCount(
+  count: number,
+  locale: string,
+  forms: { one: string; other: string; zero?: string }
+): string {
+  const intlLocale = resolveIntlLocale(locale);
+  const pluralRules = new Intl.PluralRules(intlLocale);
+  const category = pluralRules.select(count);
+
+  const unit =
+    category === 'zero' && forms.zero
+      ? forms.zero
+      : category === 'one'
+        ? forms.one
+        : forms.other;
+
+  return `${new Intl.NumberFormat(intlLocale).format(count)} ${unit}`;
+}
+
+/**
  * Format USDC amount with proper precision and locale
  */
 export function formatUSDC(amount: number, locale: Locale = DEFAULT_LOCALE): string {
@@ -21,9 +61,28 @@ export function formatUSDC(amount: number, locale: Locale = DEFAULT_LOCALE): str
  */
 export function formatPricePerNight(
   pricePerNight: number,
-  locale = DEFAULT_LOCALE
+  locale: Locale = DEFAULT_LOCALE
 ): string {
-  return `${formatUSDC(pricePerNight, locale)} / night`;
+  const intlLocale = resolveIntlLocale(locale);
+  const price = formatUSDC(pricePerNight, locale);
+
+  // Use Intl.NumberFormat unit formatting where available so the "per night"
+  // suffix follows locale conventions instead of a hardcoded English string.
+  try {
+    const unitFormatter = new Intl.NumberFormat(intlLocale, {
+      style: 'unit',
+      unit: 'night',
+      unitDisplay: 'short',
+    });
+    const unitPart = unitFormatter.formatToParts(1).find((p) => p.type === 'unit');
+    if (unitPart) {
+      return `${price} / ${unitPart.value}`;
+    }
+  } catch {
+    // Fall through to the generic separator below
+  }
+
+  return `${price} / ${formatUnitCount(1, locale, { one: 'night', other: 'nights' }).replace(/^\S+\s/, '')}`;
 }
 
 /**
@@ -31,12 +90,12 @@ export function formatPricePerNight(
  */
 export function formatDate(
   date: Date | string,
-  locale = DEFAULT_LOCALE,
+  locale: Locale = DEFAULT_LOCALE,
   options?: Intl.DateTimeFormatOptions
 ): string {
   const dateObj = typeof date === 'string' ? new Date(date) : date;
 
-  const formatter = new Intl.DateTimeFormat(locale, {
+  const formatter = new Intl.DateTimeFormat(resolveIntlLocale(locale), {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
@@ -51,11 +110,11 @@ export function formatDate(
  */
 export function formatDateShort(
   date: Date | string,
-  locale = DEFAULT_LOCALE
+  locale: Locale = DEFAULT_LOCALE
 ): string {
   const dateObj = typeof date === 'string' ? new Date(date) : date;
 
-  const formatter = new Intl.DateTimeFormat(locale, {
+  const formatter = new Intl.DateTimeFormat(resolveIntlLocale(locale), {
     month: 'short',
     day: 'numeric',
   });
@@ -73,31 +132,32 @@ export function formatDateShort(
 export function formatDateRange(
   startDate: Date | string,
   endDate: Date | string,
-  locale = DEFAULT_LOCALE
+  locale: Locale = DEFAULT_LOCALE
 ): string {
   const start = typeof startDate === 'string' ? new Date(startDate) : startDate;
   const end = typeof endDate === 'string' ? new Date(endDate) : endDate;
+  const intlLocale = resolveIntlLocale(locale);
 
   // Check if same month and year
   if (
     start.getMonth() === end.getMonth() &&
     start.getFullYear() === end.getFullYear()
   ) {
-    const startFormatter = new Intl.DateTimeFormat(locale, {
+    const startFormatter = new Intl.DateTimeFormat(intlLocale, {
       month: 'short',
       day: 'numeric',
     });
-    const endDay = end.getDate();
+    const endDay = new Intl.NumberFormat(intlLocale).format(end.getDate());
     return `${startFormatter.format(start)} – ${endDay}`;
   }
 
   // Check if same year
   if (start.getFullYear() === end.getFullYear()) {
-    const startFormatter = new Intl.DateTimeFormat(locale, {
+    const startFormatter = new Intl.DateTimeFormat(intlLocale, {
       month: 'short',
       day: 'numeric',
     });
-    const endFormatter = new Intl.DateTimeFormat(locale, {
+    const endFormatter = new Intl.DateTimeFormat(intlLocale, {
       month: 'short',
       day: 'numeric',
       year: 'numeric',
@@ -113,8 +173,11 @@ export function formatDateRange(
 /**
  * Format a duration in nights
  */
-export function formatNights(nights: number): string {
-  return nights === 1 ? '1 night' : `${nights} nights`;
+export function formatNights(
+  nights: number,
+  locale: Locale = DEFAULT_LOCALE
+): string {
+  return formatUnitCount(nights, locale, { one: 'night', other: 'nights' });
 }
 
 /**
@@ -123,7 +186,7 @@ export function formatNights(nights: number): string {
 export function formatTotalPrice(
   pricePerNight: number,
   numberOfNights: number,
-  locale = DEFAULT_LOCALE
+  locale: Locale = DEFAULT_LOCALE
 ): string {
   const total = pricePerNight * numberOfNights;
   return formatUSDC(total, locale);
@@ -138,5 +201,5 @@ export function getPreferredLocale(): string {
   }
 
   const language = navigator.language || DEFAULT_LOCALE;
-  return language;
+  return resolveIntlLocale(language);
 }

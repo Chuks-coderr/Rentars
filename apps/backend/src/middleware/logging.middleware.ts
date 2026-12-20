@@ -14,8 +14,16 @@ export const CORRELATION_HEADERS = {
 } as const;
 
 /**
- * Read a single header value as a trimmed, length-bounded string.
- * Returns undefined for missing, non-string, or empty values.
+ * Allowed shape for caller-supplied correlation identifiers.
+ * Only URL-safe identifier characters are accepted; anything else (control
+ * characters, whitespace, quotes, newlines, etc.) is rejected so that a
+ * user-supplied header cannot inject fake log fields or break log parsing.
+ */
+const SAFE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/**
+ * Read a single header value as a trimmed, length-bounded, validated string.
+ * Returns undefined for missing, non-string, empty, or unsafe values.
  */
 function readHeader(req: Request, name: string): string | undefined {
   const raw = req.headers[name];
@@ -23,8 +31,10 @@ function readHeader(req: Request, name: string): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   if (trimmed.length === 0) return undefined;
-  // Bound user-supplied identifiers so they cannot bloat log lines.
-  return trimmed.slice(0, 128);
+  // Reject values that are not plain identifiers (prevents log injection and
+  // unbounded growth of log lines from user-supplied headers).
+  if (!SAFE_ID_PATTERN.test(trimmed)) return undefined;
+  return trimmed;
 }
 
 // ── Log levels ────────────────────────────────────────────────────────────────
@@ -59,7 +69,6 @@ export interface LogEntry {
   userId?: string;
   traceId?: string;
   spanId?: string;
-  correlationId?: string;
   [key: string]: unknown;
 }
 
@@ -71,7 +80,9 @@ export interface LogEntry {
  * credentials into the log-aggregation pipeline.
  */
 const SAFE_SCHEMA_KEYS = new Set([
-  'level', 'message', 'timestamp', 'requestId', 'userId',
+  'level', 'message', 'timestamp', 'requestId', 'correlationId',
+  'bookingId', 'operationId', 'userId', 'traceId', 'spanId',
+  'service', 'environment',
   'method', 'path', 'status', 'durationMs', 'ip',
   'userAgent', 'route',
 ]);
@@ -114,7 +125,8 @@ export function structuredLog(entry: LogEntry): void {
   const merged: LogEntry = {
     service: 'rentars-api',
     environment: env.NODE_ENV,
-    ...entry,
+    ...safeFields,
+    ...redactedExtras,
     requestId: entry.requestId ?? context?.requestId,
     correlationId: entry.correlationId ?? context?.correlationId,
     bookingId: entry.bookingId ?? context?.bookingId,
@@ -166,8 +178,12 @@ export function requestIdMiddleware(
   const requestId = readHeader(req, CORRELATION_HEADERS.requestId) ?? randomUUID();
   const correlationId =
     readHeader(req, CORRELATION_HEADERS.correlationId) ?? requestId;
+  // Booking and operation ids are optional, but when absent we still mint a
+  // stable operation id so deferred work (retries, queue jobs) can be traced
+  // back to this request even if the caller did not supply one.
   const bookingId = readHeader(req, CORRELATION_HEADERS.bookingId);
-  const operationId = readHeader(req, CORRELATION_HEADERS.operationId);
+  const operationId =
+    readHeader(req, CORRELATION_HEADERS.operationId) ?? randomUUID();
 
   // Attach to the request object for downstream middleware and controllers
   const typedReq = req as RequestWithId;
@@ -176,9 +192,14 @@ export function requestIdMiddleware(
   typedReq.bookingId = bookingId;
   typedReq.operationId = operationId;
 
-  // Echo back so the client can correlate responses
+  // Echo back so the client can correlate responses and reuse the ids when
+  // retrying or polling deferred work.
   res.setHeader('X-Request-Id', requestId);
   res.setHeader('X-Correlation-Id', correlationId);
+  res.setHeader('X-Operation-Id', operationId);
+  if (bookingId) {
+    res.setHeader('X-Booking-Id', bookingId);
+  }
 
   // Bind the correlation ids (and method/path) to the async context for the
   // rest of the request lifecycle, so any log call made further down the
@@ -266,6 +287,9 @@ export function requestLoggingMiddleware(
       // userAgent sourced from the already-redacted header map (safe field)
       userAgent: safeHeaders['user-agent'] as string | undefined,
       ip: req.ip,
+      // Redacted header map is attached as an extra so it passes through
+      // redactLogFields; auth/cookie headers are already stripped above.
+      headers: safeHeaders,
     });
   });
 

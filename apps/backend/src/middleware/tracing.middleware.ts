@@ -13,6 +13,7 @@
 import { type Request, type Response, type NextFunction } from 'express';
 import { extractTraceContext, injectTraceContext, runWithTraceContext, startSpan, endSpan, SpanKind } from '../config/tracing.js';
 import { structuredLog } from './logging.middleware.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 export interface TracedRequest extends Request {
   traceContext?: ReturnType<typeof extractTraceContext>;
@@ -29,6 +30,28 @@ const SKIP_PATHS = new Set(['/health', '/metrics', '/favicon.ico', '/api/v1/clie
 const CORRELATION_HEADER = 'x-correlation-id';
 const BOOKING_HEADER = 'x-booking-id';
 const OPERATION_HEADER = 'x-operation-id';
+
+/**
+ * Attribute keys that must never be attached to spans or logs. Auth headers,
+ * wallet secrets and payment payloads are excluded by name so that even if a
+ * caller passes a raw request/headers object into span attributes, nothing
+ * sensitive is recorded.
+ */
+const REDACTED_ATTRIBUTE_PATTERN = /(authorization|cookie|set-cookie|api[-_]?key|secret|password|passwd|token|wallet|mnemonic|private[-_]?key|seed|signature|payment|card|cvv|iban|account[-_]?number|payload)/i;
+
+/**
+ * Strip any sensitive keys from a flat attribute bag before it is recorded on
+ * a span or emitted to structured logs.
+ */
+export function redactTraceAttributes(attributes: Record<string, unknown>): Record<string, unknown> {
+  const safe: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(attributes)) {
+    if (REDACTED_ATTRIBUTE_PATTERN.test(key)) continue;
+    if (value === undefined) continue;
+    safe[key] = value;
+  }
+  return safe;
+}
 
 /**
  * Sanitize a user-supplied correlation value before it is logged or echoed.
@@ -76,7 +99,7 @@ export function tracingMiddleware(req: Request, res: Response, next: NextFunctio
   const bookingId = readHeader(req, BOOKING_HEADER);
   const operationId = readHeader(req, OPERATION_HEADER);
 
-  const span = startSpan(`${req.method} ${req.path}`, SpanKind.SERVER, {
+  const span = startSpan(`${req.method} ${req.path}`, SpanKind.SERVER, redactTraceAttributes({
     'http.method': req.method,
     'http.route': req.path,
     'http.target': req.url,
@@ -88,7 +111,7 @@ export function tracingMiddleware(req: Request, res: Response, next: NextFunctio
     'correlation.id': correlationId,
     ...(bookingId ? { 'booking.id': bookingId } : {}),
     ...(operationId ? { 'operation.id': operationId } : {}),
-  });
+  }));
 
   const tracedReq = req as TracedRequest;
   tracedReq.traceContext = context;
@@ -187,14 +210,14 @@ export function createChildSpanFromRequest(req: Request, name: string, kind: Spa
   const traceContext = getRequestTraceContext(req);
   if (traceContext) {
     const traced = req as TracedRequest;
-    const correlationAttributes: Record<string, unknown> = {
+    const correlationAttributes: Record<string, unknown> = redactTraceAttributes({
       'span.name': name,
       'span.kind': kind,
       'correlation.id': getRequestCorrelationId(req),
       ...(traced.bookingId ? { 'booking.id': traced.bookingId } : {}),
       ...(traced.operationId ? { 'operation.id': traced.operationId } : {}),
       ...(attributes ?? {}),
-    };
+    });
     structuredLog('debug', 'child span created', correlationAttributes);
     return {
       traceId: traceContext.traceId,
@@ -205,4 +228,75 @@ export function createChildSpanFromRequest(req: Request, name: string, kind: Spa
     };
   }
   return undefined;
+}
+
+// ── Deferred work / worker context restoration ────────────────────────────────
+
+export interface PersistedCorrelationContext {
+  correlationId?: string;
+  bookingId?: string;
+  operationId?: string;
+  traceId?: string;
+  spanId?: string;
+  sampled?: boolean;
+}
+
+/**
+ * Normalize a persisted correlation context (e.g. read back from a queue or
+ * idempotency record) so untrusted stored values are sanitized before use.
+ */
+export function normalizeCorrelationContext(input: Partial<PersistedCorrelationContext> | undefined | null): PersistedCorrelationContext {
+  if (!input) return {};
+  return {
+    correlationId: sanitizeCorrelationValue(input.correlationId),
+    bookingId: sanitizeCorrelationValue(input.bookingId),
+    operationId: sanitizeCorrelationValue(input.operationId),
+    traceId: sanitizeCorrelationValue(input.traceId),
+    spanId: sanitizeCorrelationValue(input.spanId),
+    sampled: typeof input.sampled === 'boolean' ? input.sampled : undefined,
+  };
+}
+
+const workerCorrelationStorage = new AsyncLocalStorage<PersistedCorrelationContext>();
+
+/** Returns the correlation context active for the current worker execution. */
+export function getWorkerCorrelationContext(): PersistedCorrelationContext | undefined {
+  return workerCorrelationStorage.getStore();
+}
+
+/**
+ * Restore trace and correlation context in a worker entry point (queue
+ * consumer, retry job, scheduler) so logs and provider calls made during the
+ * deferred work carry the originating operation identifiers.
+ */
+export function runWithCorrelationContext<T>(
+  persisted: Partial<PersistedCorrelationContext> | undefined | null,
+  fn: () => T,
+): T {
+  const normalized = normalizeCorrelationContext(persisted);
+  const traceContext: TraceContext = {
+    traceId: normalized.traceId ?? normalized.correlationId ?? crypto.randomUUID(),
+    spanId: normalized.spanId ?? crypto.randomUUID(),
+    sampled: normalized.sampled ?? false,
+  };
+  const baggage: Record<string, string> = {};
+  if (normalized.correlationId) baggage['correlation.id'] = normalized.correlationId;
+  if (normalized.bookingId) baggage['booking.id'] = normalized.bookingId;
+  if (normalized.operationId) baggage['operation.id'] = normalized.operationId;
+  (traceContext as { baggage?: Record<string, string> }).baggage = baggage;
+
+  return workerCorrelationStorage.run(normalized, () =>
+    runWithTraceContext(traceContext, fn),
+  );
+}
+
+/**
+ * Build a correlation context from the currently active request or worker
+ * context. Useful when a worker enqueues follow-up work and must carry the
+ * same identifiers forward.
+ */
+export function getActiveCorrelationContext(): PersistedCorrelationContext {
+  const worker = workerCorrelationStorage.getStore();
+  if (worker) return { ...worker };
+  return {};
 }

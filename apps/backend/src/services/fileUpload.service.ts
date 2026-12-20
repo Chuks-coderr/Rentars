@@ -1,6 +1,11 @@
 import sharp from 'sharp';
 import { structuredLog } from '@/middleware/logging.middleware.js';
-import { IMAGE_LIMITS } from './imageValidation.js';
+import {
+  IMAGE_LIMITS,
+  detectImageFormat,
+  assertDimensionsAllowed,
+  assertSingleFrame,
+} from './imageValidation.js';
 
 export interface FileValidationOptions {
   maxSizeBytes: number;
@@ -11,39 +16,23 @@ export interface FileValidationOptions {
   allowedFormats: string[];
 }
 
+function parsePositiveInt(value: string | undefined, fallback: number): number {
+  if (!value) return fallback;
+  const parsed = Number.parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 export const DEFAULT_IMAGE_OPTIONS: FileValidationOptions = {
-  maxSizeBytes: 10 * 1024 * 1024, // 10MB
-  maxWidth: 4096,
-  maxHeight: 4096,
-  minWidth: 200,
-  minHeight: 200,
+  maxSizeBytes: parsePositiveInt(process.env.UPLOAD_MAX_FILE_SIZE_BYTES, IMAGE_LIMITS.maxFileSizeBytes),
+  maxWidth: parsePositiveInt(process.env.UPLOAD_MAX_IMAGE_WIDTH, IMAGE_LIMITS.maxWidth),
+  maxHeight: parsePositiveInt(process.env.UPLOAD_MAX_IMAGE_HEIGHT, IMAGE_LIMITS.maxHeight),
+  minWidth: parsePositiveInt(process.env.UPLOAD_MIN_IMAGE_WIDTH, IMAGE_LIMITS.minWidth),
+  minHeight: parsePositiveInt(process.env.UPLOAD_MIN_IMAGE_HEIGHT, IMAGE_LIMITS.minHeight),
   allowedFormats: ['jpeg', 'png', 'webp'],
 };
 
-const MAGIC_BYTES = {
-  jpeg: [0xff, 0xd8, 0xff],
-  png: [0x89, 0x50, 0x4e, 0x47],
-  webp: [0x52, 0x49, 0x46, 0x46], // RIFF header
-  gif: [0x47, 0x49, 0x46],
-  bmp: [0x42, 0x4d],
-  svg: [0x3c, 0x3f, 0x78, 0x6d], // <?xml
-  exe: [0x4d, 0x5a], // MZ (PE header)
-  zip: [0x50, 0x4b], // PK (ZIP)
-};
-
 export async function detectFileType(buffer: Buffer): Promise<string | null> {
-  const bytes = Array.from(buffer.slice(0, 20));
-
-  if (bytes.slice(0, 3).every((b, i) => b === MAGIC_BYTES.jpeg[i])) return 'jpeg';
-  if (bytes.slice(0, 4).every((b, i) => b === MAGIC_BYTES.png[i])) return 'png';
-  if (bytes.slice(0, 4).every((b, i) => b === MAGIC_BYTES.webp[i])) return 'webp';
-  if (bytes.slice(0, 3).every((b, i) => b === MAGIC_BYTES.gif[i])) return 'gif';
-  if (bytes.slice(0, 2).every((b, i) => b === MAGIC_BYTES.bmp[i])) return 'bmp';
-  if (bytes.slice(0, 4).every((b, i) => b === MAGIC_BYTES.svg[i])) return 'svg';
-  if (bytes.slice(0, 2).every((b, i) => b === MAGIC_BYTES.exe[i])) return 'exe';
-  if (bytes.slice(0, 2).every((b, i) => b === MAGIC_BYTES.zip[i])) return 'zip';
-
-  return null;
+  return detectImageFormat(buffer);
 }
 
 export async function validateImage(
@@ -82,30 +71,46 @@ export async function validateImage(
   }
 
   try {
-    const image = sharp(buffer);
+    const image = sharp(buffer, { limitInputPixels: IMAGE_LIMITS.maxPixels });
     const metadata = await image.metadata();
 
     if (!metadata.width || !metadata.height) {
       return { valid: false, error: 'Could not determine image dimensions' };
     }
 
-    if (metadata.width < opts.minWidth || metadata.height < opts.minHeight) {
-      return {
-        valid: false,
-        error: `Image dimensions too small. Minimum ${opts.minWidth}x${opts.minHeight}px, got ${metadata.width}x${metadata.height}px`,
-      };
+    const dimensionError = assertDimensionsAllowed(metadata.width, metadata.height, {
+      minWidth: opts.minWidth,
+      minHeight: opts.minHeight,
+      maxWidth: opts.maxWidth,
+      maxHeight: opts.maxHeight,
+    });
+    if (dimensionError) {
+      return { valid: false, error: dimensionError };
     }
 
-    if (metadata.width > opts.maxWidth || metadata.height > opts.maxHeight) {
-      return {
-        valid: false,
-        error: `Image dimensions too large. Maximum ${opts.maxWidth}x${opts.maxHeight}px, got ${metadata.width}x${metadata.height}px`,
-      };
+    const frameError = assertSingleFrame(metadata);
+    if (frameError) {
+      structuredLog({
+        level: 'warn',
+        message: 'Upload rejected: animated or multi-frame image detected',
+        timestamp: new Date().toISOString(),
+        detectedType,
+        fileSize: buffer.length,
+      });
+      return { valid: false, error: frameError };
     }
 
     return { valid: true };
   } catch (error) {
-    return { valid: false, error: `Image validation failed: ${error instanceof Error ? error.message : String(error)}` };
+    structuredLog({
+      level: 'warn',
+      message: 'Upload rejected: image validation failed',
+      timestamp: new Date().toISOString(),
+      detectedType,
+      fileSize: buffer.length,
+      errorName: error instanceof Error ? error.name : 'UnknownError',
+    });
+    return { valid: false, error: 'Image validation failed — file may be corrupted or malformed' };
   }
 }
 
