@@ -5,8 +5,11 @@ This document outlines the accessibility testing requirements and procedures for
 ## Overview
 
 We implement a two-tier accessibility strategy:
-1. **Automated tests** - Run in CI on every PR to catch common issues
-2. **Manual review matrix** - Tracked in `src/tests/a11y-manual-matrix.ts` for flows requiring human validation
+1. **Automated tests** - Playwright axe audits plus keyboard interaction tests
+   in `apps/web/e2e/accessibility.spec.ts`, run in CI as the
+   `accessibility-audit` job
+2. **Manual review matrix** - Tracked in [`docs/A11Y_MANUAL_MATRIX.md`](../../docs/A11Y_MANUAL_MATRIX.md)
+   for flows requiring human validation
 
 ## Automated Tests
 
@@ -14,8 +17,13 @@ We implement a two-tier accessibility strategy:
 
 ```bash
 cd apps/web
-yarn test a11y-critical-routes --run
+yarn install
+yarn build        # or run `yarn dev` in another terminal and skip the build
+CI=true PORT=3001 yarn playwright test e2e/accessibility.spec.ts --project=chromium
 ```
+
+Equivalently: `yarn e2e:accessibility` (uses the dev server started by the
+Playwright `webServer` config when `CI` is not set).
 
 ### What's Tested Automatically
 
@@ -52,7 +60,7 @@ Some accessibility requirements cannot be automated and require manual testing:
 
 The manual review matrix is maintained in:
 ```
-apps/web/src/tests/a11y-manual-matrix.ts
+docs/A11Y_MANUAL_MATRIX.md
 ```
 
 ### Flows Requiring Manual Review
@@ -101,40 +109,20 @@ For each flow, the following must be validated:
 
 ### Updating the Matrix
 
-After completing manual tests, update the matrix:
-
-```typescript
-export const accessibilityManualMatrix: A11yManualMatrix = {
-  search: {
-    keyboard: {
-      description: 'All filters and sort controls operable via keyboard',
-      tester: 'Your Name',
-      date: '2024-01-15',  // Today's date
-      passed: true,        // true if passed, false if failed, null if not tested
-      notes: 'Tested with NVDA on Firefox',
-    },
-    // ... other checks
-  },
-};
-```
+After completing manual tests, update the corresponding rows in
+`docs/A11Y_MANUAL_MATRIX.md`: set Status, Tester, Date, and Notes (tools,
+browser/screen-reader combination, and dark-theme repetition).
 
 ### Release Gate
 
-Before release, check the matrix status:
+Before release, check the matrix status in `docs/A11Y_MANUAL_MATRIX.md`:
 
-```bash
-cd apps/web
-node -e "
-const { getA11yReleaseGateStatus } = require('./src/tests/a11y-manual-matrix.ts');
-const status = getA11yReleaseGateStatus();
-console.log('Can release:', status.canRelease);
-console.log('Blocked checks:', status.blockedChecks);
-"
-```
+- Count of rows still marked `Not signed off` (blocking) and rows marked
+  `Fail` (blocking with issue links) must both be **zero**.
+- The progress line at the top of the matrix must read `36 / 36 rows signed off`.
 
-**Release is blocked if**:
-- Any check has `passed: false`
-- Critical checks are incomplete (`passed: null`)
+The manual-sign-off row in `docs/CAPABILITY_MATRIX.md` mirrors this status and
+stays `Not production-ready` until the gate is green.
 
 ## Tools
 

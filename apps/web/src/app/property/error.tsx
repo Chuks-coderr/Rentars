@@ -13,14 +13,20 @@ export default function PropertyError({ error, reset }: PropertyErrorProps) {
   const { t } = useI18n();
 
   return (
-    <ErrorContent
-      error={error}
-      reset={reset}
-      context="property-error"
-      title={t('errors.property.title')}
-      description={t('errors.property.description')}
-      retryLabel={t('errors.retry')}
-      retryAriaLabel={t('errors.retryAriaLabel')}
-    />
+    <>
+      <AsyncStateAnnouncer
+        state="error"
+        message={t('errors.property.announcement')}
+      />
+      <ErrorContent
+        error={error}
+        reset={reset}
+        context="property-error"
+        title={t('errors.property.title')}
+        description={t('errors.property.description')}
+        retryLabel={t('errors.retry')}
+        retryAriaLabel={t('errors.retryAriaLabel')}
+      />
+    </>
   );
 }

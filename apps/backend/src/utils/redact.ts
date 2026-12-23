@@ -65,7 +65,7 @@ const MAX_STRING_LENGTH = 500;
  *     authorization, cookie, x-api-key, x-auth-token
  */
 export const SENSITIVE_FIELD_PATTERN =
-  /^(password|passwd|pass|secret|token|key|seed|mnemonic|pin|cvv|cvc|otp|private|signing|api_?key|auth_?key|refresh_?token|access_?token|card_?num(?:ber)?|pan|expir(?:y|ation)|account_?num(?:ber)?|routing_?num(?:ber)?|iban|bic|ssn|tax_?id|drivers?_?licen[sc]e|national_?id|passport|phone|dob|date_?of_?birth|body|payload|raw|content|message|text|authorization|cookie|x-api-key|x-auth-token|smtp_?pass|trustless_?work_?api_?key|supabase_?service_?role_?key|jwt_?secret|metrics_?token|hcaptcha_?secret|smtp)$/i;
+  /^(?:.*(?:password|passwd|secret|token|email|key|card_?num(?:ber)?|routing_?num(?:ber)?|account_?num(?:ber)?)|.*_pass|pass|seed|mnemonic|pin|cvv|cvc|otp|private|signing|pan|expir(?:y|ation)|iban|bic|ssn|tax_?id|drivers?_?licen[sc]e|national_?id|passport|phone|dob|date_?of_?birth|body|payload|raw|content|message|text|authorization|cookie|x-api-key|x-auth-token|smtp)$/i;
 
 // ── Value-pattern redaction ───────────────────────────────────────────────────
 
@@ -93,6 +93,26 @@ const SENSITIVE_VALUE_PATTERNS: Array<{ pattern: RegExp; replacement: string }> 
   {
     pattern: /\b[0-9a-f]{64}\b/gi,
     replacement: '[HEX_SECRET_REDACTED]',
+  },
+  // Stellar secret keys embedded in longer strings (e.g. "seed=S...")
+  {
+    pattern: /(?:seed|secret|private[_-]?key)\s*[=:]\s*S[A-Z2-7]{55}/gi,
+    replacement: '[STELLAR_SECRET_REDACTED]',
+  },
+  // Basic auth credentials in header values
+  {
+    pattern: /\bBasic\s+[A-Za-z0-9+/]+=*/gi,
+    replacement: 'Basic [CREDENTIALS_REDACTED]',
+  },
+  // API key / token query or key-value pairs (api_key=..., token=..., secret=...)
+  {
+    pattern: /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|passwd|token)\s*[=:]\s*[^\s&"',;]+/gi,
+    replacement: '$1=[REDACTED]',
+  },
+  // Card-like digit sequences (13-19 digits, optionally grouped) — full PANs
+  {
+    pattern: /\b(?:\d[ -]?){13,19}\b/g,
+    replacement: '[CARD_NUMBER_REDACTED]',
   },
   // Email addresses — scrubbed from arbitrary string values
   // (the top-level `userId` / `actorId` label can still reference a user; full
@@ -143,7 +163,11 @@ export function redactLogFields(value: unknown, depth = 0): RedactableValue {
   if (typeof value === 'object') {
     const result: Record<string, unknown> = {};
     for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_FIELD_PATTERN.test(key)) {
+      if (isCorrelationField(key)) {
+        // Correlation IDs are non-secret and must survive for tracing, but
+        // still scrub credential-shaped values that may have been smuggled in.
+        result[key] = redactLogFields(nested, depth + 1);
+      } else if (SENSITIVE_FIELD_PATTERN.test(key)) {
         result[key] = '[REDACTED]';
       } else {
         result[key] = redactLogFields(nested, depth + 1);
@@ -192,6 +216,9 @@ export function redactRequestHeaders(
     'accept-encoding',
     'accept-language',
     'x-request-id',
+    'x-correlation-id',
+    'x-operation-id',
+    'x-booking-id',
     'x-forwarded-for',
     'x-real-ip',
     'origin',
@@ -199,11 +226,29 @@ export function redactRequestHeaders(
     'host',
   ]);
 
+  // Headers that are always dropped regardless of allowlist membership.
+  const ALWAYS_REDACT_HEADERS = new Set([
+    'authorization',
+    'proxy-authorization',
+    'cookie',
+    'set-cookie',
+    'x-api-key',
+    'x-auth-token',
+    'x-wallet-secret',
+  ]);
+
   const result: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(headers)) {
     const lower = name.toLowerCase();
-    if (SAFE_HEADERS.has(lower)) {
-      result[name] = value;
+    if (ALWAYS_REDACT_HEADERS.has(lower)) {
+      result[name] = '[REDACTED]';
+    } else if (SAFE_HEADERS.has(lower)) {
+      // Even allowlisted headers are value-scrubbed for embedded credentials.
+      result[name] = Array.isArray(value)
+        ? value.map((entry) => redactStringValue(entry))
+        : typeof value === 'string'
+          ? redactStringValue(value)
+          : value;
     } else {
       result[name] = '[REDACTED]';
     }

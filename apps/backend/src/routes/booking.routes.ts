@@ -7,13 +7,13 @@ import {
   createBooking,
   declineModification,
   deleteBooking,
-  disputeBooking,
   getBooking,
   getBookingCalendar,
   getBookingReceipt,
   getBookingStatusHistory,
   getCalendarFeedToken,
   getDisputeTimeline,
+  getIdempotencyStatus,
   getRefundPreviewHandler,
   getRefundStatusHandler,
   rotateCalendarFeedToken,
@@ -61,6 +61,11 @@ router.get('/', authenticate, validatePagination, listUserBookings);
 // Must be registered BEFORE /:id to avoid being swallowed by the param route.
 router.get('/calendar-feed-token', authenticate, getCalendarFeedToken);
 
+// GET /api/v1/bookings/idempotency-status
+// Reconnect-safe status lookup: returns whether the server committed a booking
+// for the given Idempotency-Key header.  Must be before /:id.
+router.get('/idempotency-status', authenticate, getIdempotencyStatus);
+
 // POST /api/v1/bookings/calendar-feed-token/rotate — revoke old token, issue new one
 router.post('/calendar-feed-token/rotate', authenticate, rotateCalendarFeedToken);
 
@@ -97,11 +102,6 @@ router.post('/:id/confirm', authenticate, confirmBooking);
 // POST /api/v1/bookings/:id/complete
 // Tenant marks stay as completed → status: Completed
 router.post('/:id/complete', authenticate, completeBooking);
-
-// POST /api/v1/bookings/:id/dispute
-// Tenant raises a dispute → status: Disputed (escrow held)
-// Body: { reason?: string }
-router.post('/:id/dispute', authenticate, disputeBooking);
 
 // POST /api/v1/bookings/:id/cancel
 // Tenant cancels a booking → refund computed from booking-time snapshot → escrow settled → both parties notified

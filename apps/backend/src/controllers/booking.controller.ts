@@ -847,7 +847,9 @@ export async function raiseDispute(req: Request, res: Response): Promise<void> {
 /**
  * POST /api/v1/bookings/:id/dispute/resolve
  *
- * Resolve a dispute on a booking. Only admins/moderators may resolve disputes.
+ * Admin/moderator dispute resolution. Records the explicit decision and
+ * reports the settlement state separately — a recorded decision never implies
+ * the refund/release has completed (#1175).
  */
 export async function resolveDispute(req: Request, res: Response): Promise<void> {
   const authUser = (req as Request & { user?: { id: string; role?: string } }).user;
@@ -857,22 +859,43 @@ export async function resolveDispute(req: Request, res: Response): Promise<void>
     return;
   }
 
-  const { resolution, admin_notes } = req.body as {
-    resolution: 'refund_tenant' | 'release_to_host';
+  const body = req.body as {
+    outcome?: 'refund_tenant' | 'release_to_host' | 'split';
+    resolution?: 'refund_tenant' | 'release_to_host';
+    resolution_note?: string;
     admin_notes?: string;
+    payment_consequence?: 'refund' | 'release' | 'split' | 'none';
+    evidence_refs?: string[];
   };
+
+  const outcome = body.outcome ?? body.resolution ?? 'release_to_host';
+  const reasoning = body.resolution_note ?? body.admin_notes;
+  const paymentConsequence = body.payment_consequence
+    ?? (outcome === 'split' ? 'split' : undefined);
 
   const result = await bookingService.resolveDispute(
     req.params.id,
-    authUser.id,
-    resolution,
-    admin_notes,
-    authUser.role
+    { id: authUser.id, role: authUser.role },
+    {
+      outcome,
+      reasoning,
+      evidenceRefs: body.evidence_refs,
+      paymentConsequence,
+    },
   );
 
   if (!result.success) {
-    const statusCode = result.statusCode ?? (result.error?.startsWith('Forbidden') ? 403 : 400);
-    res.status(statusCode).json({ error: result.error });
+    const statusCode = result.statusCode
+      ?? (result.code === 'DISPUTE_CONFLICTING_REVIEWER' || result.code === 'DISPUTE_REVIEWER_MISMATCH'
+        ? 409
+        : result.error?.startsWith('Forbidden') ? 403
+        : result.error === 'Booking not found' ? 404
+        : 400);
+    res.status(statusCode).json({
+      error: result.error,
+      code: result.code ?? undefined,
+      settlement_state: 'pending',
+    });
     return;
   }
 
@@ -1003,4 +1026,66 @@ export async function getRefundStatusHandler(req: AuthRequest, res: Response): P
     createdAt: refund.created_at,
     updatedAt: refund.updated_at,
   });
+}
+
+/**
+ * GET /api/v1/bookings/idempotency-status
+ *
+ * Reconnect-safe status lookup for booking submissions that may have crossed a
+ * connectivity boundary.  The frontend sends its pending idempotency key after
+ * reconnect; this endpoint reports whether the server already committed the
+ * booking so the client never blindly re-submits.
+ *
+ * Response shapes:
+ *   { status: 'completed', booking: { ... } }   — booking was committed; client should surface it
+ *   { status: 'processing' }                     — still in flight; client should retry later
+ *   { status: 'not_found' }                      — key unknown or expired; client may resubmit
+ *
+ * Security:
+ *   - Requires a valid session (authenticate middleware).
+ *   - Only the owner of the idempotency record may query it; the lookup is
+ *     scoped to the authenticated user so one user cannot probe another's keys.
+ *   - The Idempotency-Key header value is the same UUID the client generated
+ *     at form-open time (crypto.randomUUID in useBookingSubmit).
+ */
+export async function getIdempotencyStatus(req: Request, res: Response): Promise<void> {
+  const authReq = req as AuthRequest;
+  const userId = authReq.user?.id ?? authReq.userId;
+
+  if (!userId) {
+    res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const rawKey = req.headers['idempotency-key'];
+
+  if (!rawKey || typeof rawKey !== 'string' || rawKey.trim() === '') {
+    res.status(400).json({ error: 'Idempotency-Key header is required' });
+    return;
+  }
+
+  const key = rawKey.trim();
+
+  const result = await lookup(userId, key);
+
+  if (!result.success) {
+    res.status(503).json({ error: 'Status lookup temporarily unavailable' });
+    return;
+  }
+
+  if (!result.data) {
+    // Key has never been seen or has been purged — client may safely resubmit.
+    res.status(404).json({ status: 'not_found' });
+    return;
+  }
+
+  const record = result.data;
+
+  if (record.status === 'processing') {
+    res.json({ status: 'processing' });
+    return;
+  }
+
+  // status === 'completed': return the original response body as `booking`.
+  res.json({ status: 'completed', booking: record.response_body });
 }

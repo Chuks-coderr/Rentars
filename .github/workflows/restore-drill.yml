@@ -4,6 +4,13 @@ name: Backup Restore Drill
 # extensions, RLS policies and representative data intact (#736).
 # The source must be the sanitized nonproduction database; the scratch database
 # is a separate instance that the drill creates and drops its own database on.
+#
+# Schedule: Mondays at 03:30 UTC (weekly, as documented in
+# docs/backup-restore-verification.md and docs/RECOVERY_RUNBOOK.md §6).
+#
+# On failure, an issue is opened with the drill report so the operations team
+# can track remediation.  See docs/backup-restore-verification.md for the full
+# procedure and docs/RECOVERY_RUNBOOK.md §7 for the follow-up risk register.
 
 on:
   schedule:
@@ -12,6 +19,7 @@ on:
 
 permissions:
   contents: read
+  issues: write   # needed to open failure issues
 
 jobs:
   restore-drill:
@@ -23,19 +31,60 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # ── Preflight: verify all required secrets are set ─────────────────────
+      # This step fails fast with a clear message rather than letting the drill
+      # script exit mid-way with a cryptic environment error.  Missing secrets
+      # are a known failure mode (see RECOVERY_RUNBOOK.md §7.2.2 risks N1-1,
+      # N2-1, N3-1 etc.).
+      - name: Verify required secrets are set
+        run: |
+          set -euo pipefail
+          missing=()
+
+          check_secret() {
+            local name="$1" value="$2"
+            if [[ -z "$value" ]]; then
+              missing+=("$name")
+            fi
+          }
+
+          check_secret BACKUP_ENCRYPTION_KEY       "${{ secrets.BACKUP_ENCRYPTION_KEY }}"
+          check_secret DRILL_SOURCE_DB_HOST        "${{ secrets.DRILL_SOURCE_DB_HOST }}"
+          check_secret DRILL_SOURCE_DB_NAME        "${{ secrets.DRILL_SOURCE_DB_NAME }}"
+          check_secret DRILL_SOURCE_DB_USER        "${{ secrets.DRILL_SOURCE_DB_USER }}"
+          check_secret DRILL_SOURCE_DB_PASSWORD    "${{ secrets.DRILL_SOURCE_DB_PASSWORD }}"
+          check_secret DRILL_SCRATCH_DB_HOST       "${{ secrets.DRILL_SCRATCH_DB_HOST }}"
+          check_secret DRILL_SCRATCH_DB_USER       "${{ secrets.DRILL_SCRATCH_DB_USER }}"
+          check_secret DRILL_SCRATCH_DB_PASSWORD   "${{ secrets.DRILL_SCRATCH_DB_PASSWORD }}"
+
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "::error::Restore drill cannot run: the following secrets are missing from the 'restore-drill' environment: ${missing[*]}"
+            echo ""
+            echo "To fix: add the missing secrets in GitHub → Settings → Environments → restore-drill → Secrets."
+            echo "See docs/backup-restore-verification.md §Configuration for the full variable list."
+            exit 1
+          fi
+
+          echo "All required secrets are present."
+
       - name: Run restore drill
         env:
           BACKUP_ENCRYPTION_KEY: ${{ secrets.BACKUP_ENCRYPTION_KEY }}
-          PROD_DB_HOST: ${{ secrets.DRILL_SOURCE_DB_HOST }}
-          PROD_DB_PORT: ${{ secrets.DRILL_SOURCE_DB_PORT }}
-          PROD_DB_NAME: ${{ secrets.DRILL_SOURCE_DB_NAME }}
-          PROD_DB_USER: ${{ secrets.DRILL_SOURCE_DB_USER }}
-          PROD_DB_PASSWORD: ${{ secrets.DRILL_SOURCE_DB_PASSWORD }}
-          VERIFY_DB_HOST: ${{ secrets.DRILL_SCRATCH_DB_HOST }}
-          VERIFY_DB_PORT: ${{ secrets.DRILL_SCRATCH_DB_PORT }}
-          VERIFY_DB_USER: ${{ secrets.DRILL_SCRATCH_DB_USER }}
-          VERIFY_DB_PASSWORD: ${{ secrets.DRILL_SCRATCH_DB_PASSWORD }}
-          DRILL_REPORT_DIR: restore-drill-reports
+          PROD_DB_HOST:          ${{ secrets.DRILL_SOURCE_DB_HOST }}
+          PROD_DB_PORT:          ${{ secrets.DRILL_SOURCE_DB_PORT }}
+          PROD_DB_NAME:          ${{ secrets.DRILL_SOURCE_DB_NAME }}
+          PROD_DB_USER:          ${{ secrets.DRILL_SOURCE_DB_USER }}
+          PROD_DB_PASSWORD:      ${{ secrets.DRILL_SOURCE_DB_PASSWORD }}
+          VERIFY_DB_HOST:        ${{ secrets.DRILL_SCRATCH_DB_HOST }}
+          VERIFY_DB_PORT:        ${{ secrets.DRILL_SCRATCH_DB_PORT }}
+          VERIFY_DB_USER:        ${{ secrets.DRILL_SCRATCH_DB_USER }}
+          VERIFY_DB_PASSWORD:    ${{ secrets.DRILL_SCRATCH_DB_PASSWORD }}
+          DRILL_REPORT_DIR:      restore-drill-reports
+          # RPO: 24 h (86400 s).  Fail the drill if the backup is older.
+          DRILL_RPO_SECONDS:     "86400"
+          # RTO: 30 min (1800 s).  Fail the drill if restore + validation
+          # takes longer — matches the target in backup-restore-verification.md.
+          DRILL_RTO_SECONDS:     "1800"
         run: bash scripts/backup-restore-drill.sh
 
       - name: Upload drill reports
@@ -45,3 +94,53 @@ jobs:
           name: restore-drill-reports-${{ github.run_id }}
           path: restore-drill-reports/
           retention-days: 90
+
+      # ── Open a tracking issue on failure ───────────────────────────────────
+      # Every failed drill must produce a follow-up risk entry in
+      # docs/RECOVERY_RUNBOOK.md §7.2 with an owner and a due date.
+      - name: Open issue on failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const files = fs.readdirSync(process.cwd())
+              .filter(f => f.startsWith('restore-drill-reports/restore-drill-') && f.endsWith('.json'))
+              .sort().reverse();
+
+            let reportBlock = '';
+            if (files.length > 0) {
+              try {
+                const report = JSON.parse(fs.readFileSync(files[0], 'utf8'));
+                reportBlock = '\n\n```json\n' + JSON.stringify(report, null, 2) + '\n```';
+              } catch {}
+            }
+
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+
+            const body = [
+              'The scheduled backup restore drill failed.',
+              '',
+              `**Workflow run:** ${runUrl}`,
+              `**Triggered by:** \`${context.eventName}\``,
+              '',
+              '## Required follow-up',
+              '',
+              'Per `docs/RECOVERY_RUNBOOK.md §7.2`, every failed drill must produce',
+              'a follow-up risk entry with:',
+              '- A description of the failure',
+              '- An owner (A)',
+              '- A due date',
+              '- A tracking link back to this issue',
+              '',
+              'Add a row to the §7.2 table before closing this issue.',
+              reportBlock,
+            ].join('\n');
+
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `Backup restore drill FAILED — ${new Date().toISOString().slice(0, 10)}`,
+              body,
+              labels: ['recovery', 'ops', 'drill-failed'],
+            });

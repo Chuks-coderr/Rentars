@@ -16,31 +16,25 @@
   "scripts": {
     "dev": "concurrently --names \"backend,frontend\" --prefix-colors \"blue,green\" \"bun --cwd apps/backend run dev\" \"yarn --cwd apps/web dev\"",
     "build": "bun --cwd apps/backend run build && yarn --cwd apps/web build",
-    "test": "bun --cwd apps/backend run test && yarn --cwd apps/web test",
+    "test": "bun --cwd apps/backend run test && yarn --cwd apps/web test --run",
     "lint": "biome check .",
     "lint:fix": "biome check . --write",
     "format": "biome format --write .",
-    "clean": "find . -name 'node_modules' -type d -prune -exec rm -rf '{}' + && find . -name 'dist' -type d -prune -exec rm -rf '{}' + && find . -name '.next' -type d -prune -exec rm -rf '{}' +",
-    "engines:check": "bash scripts/check-engines.sh",
-    "versions": "bash scripts/check-engines.sh",
-    "check:workspaces": "bash scripts/check-workspaces.sh",
+    "clean": "node -e \"const{execSync:e}=require('child_process');['node_modules','dist','.next'].forEach(d=>e('node -e \\\"require(\\\\\\\"fs\\\\\\\").rmSync(\\\\\\\"'+d+'\\\\\\\",{recursive:true,force:true})\\\"',{stdio:\\'inherit\\'}))}\"",
+    "engines:check": "node scripts/check-engines.mjs",
+    "versions": "node scripts/check-engines.mjs",
+    "check:workspaces": "node scripts/check-workspaces.mjs",
     "release:validate": "bun run scripts/validate-changelog.ts",
     "release:manifest": "bun run scripts/generate-release-manifest.ts",
-    "audit": "yarn workspace rentars-backend audit --audit-level=high && yarn workspace web audit --audit-level=high",
-    "audit:backend": "yarn workspace rentars-backend audit --audit-level=high",
-    "audit:web": "yarn workspace web audit --audit-level=high",
-    "audit:contracts": "cd apps/contracts && cargo audit",
+    "audit:backend": "cd apps/backend && bun audit",
+    "audit:web": "cd apps/web && yarn npm audit --severity high",
+    "audit:contracts": "cd apps/contracts && cargo audit --config .cargo/audit.toml",
     "audit:all": "yarn audit:backend && yarn audit:web && yarn audit:contracts"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",
-    "@testing-library/dom": "^10.4.1",
     "@types/bun": "latest",
-    "@types/express": "^4.17.23",
     "concurrently": "^9.1.2"
-  },
-  "dependencies": {
-    "@stellar/stellar-sdk": "^13.3.0"
   },
   "packageManager": "yarn@1.22.22"
 }

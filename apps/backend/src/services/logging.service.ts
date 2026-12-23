@@ -65,6 +65,130 @@ export function setRequestContextIdentifiers(ids: {
   if (ids.correlationId) store.correlationId = ids.correlationId;
 }
 
+/**
+ * Serializable correlation identifiers persisted alongside deferred work
+ * (queue records, retry rows, sync jobs) so a worker can restore context
+ * after a retry or a process restart.
+ */
+export interface PersistedCorrelationContext {
+  requestId?: string;
+  correlationId?: string;
+  bookingId?: string;
+  operationId?: string;
+  userId?: string;
+  method?: string;
+  path?: string;
+}
+
+/**
+ * Snapshot the current correlation context into a plain, JSON-safe object
+ * suitable for persistence on a queue record or retry entry.
+ */
+export function serializeRequestContext(
+  overrides?: Partial<PersistedCorrelationContext>,
+): PersistedCorrelationContext {
+  const store = getRequestContext();
+  const merged: PersistedCorrelationContext = {
+    requestId: overrides?.requestId ?? store?.requestId,
+    correlationId:
+      overrides?.correlationId ?? store?.correlationId ?? store?.requestId,
+    bookingId: overrides?.bookingId ?? store?.bookingId,
+    operationId: overrides?.operationId ?? store?.operationId,
+    userId: overrides?.userId ?? store?.userId,
+    method: overrides?.method ?? store?.method,
+    path: overrides?.path ?? store?.path,
+  };
+  // Drop undefined keys so persisted records stay compact and deterministic.
+  return Object.fromEntries(
+    Object.entries(merged).filter(([, value]) => value !== undefined),
+  ) as PersistedCorrelationContext;
+}
+
+/**
+ * Build a RequestLogContext from a persisted correlation record. Falls back to
+ * a generated correlation id when the record predates correlation support so
+ * worker logs are always correlatable.
+ */
+export function restoreRequestContext(
+  persisted: PersistedCorrelationContext | null | undefined,
+  fallback?: { requestId?: string; correlationId?: string },
+): RequestLogContext {
+  const requestId =
+    persisted?.requestId ?? fallback?.requestId ?? persisted?.correlationId ?? fallback?.correlationId ?? 'unknown';
+  const correlationId =
+    persisted?.correlationId ?? fallback?.correlationId ?? requestId;
+  return {
+    requestId,
+    correlationId,
+    bookingId: persisted?.bookingId,
+    operationId: persisted?.operationId,
+    userId: persisted?.userId,
+    method: persisted?.method,
+    path: persisted?.path,
+  };
+}
+
+/**
+ * Run a deferred/worker callback inside a correlation context restored from a
+ * persisted record. Use this in queue consumers, retry handlers, and sync jobs
+ * so every log line emitted by the callback carries the originating
+ * request/booking/operation identifiers.
+ */
+export function runWithRestoredContext<T>(
+  persisted: PersistedCorrelationContext | null | undefined,
+  callback: () => T,
+  fallback?: { requestId?: string; correlationId?: string },
+): T {
+  return runWithRequestContext(
+    restoreRequestContext(persisted, fallback),
+    callback,
+  );
+}
+
+/**
+ * Merge correlation identifiers into an outgoing record (queue payload, retry
+ * row, provider request metadata) without clobbering values already present.
+ */
+export function withCorrelationIds<T extends Record<string, unknown>>(
+  record: T,
+  overrides?: Partial<PersistedCorrelationContext>,
+): T & PersistedCorrelationContext {
+  const snapshot = serializeRequestContext(overrides);
+  const out: Record<string, unknown> = { ...record };
+  for (const [key, value] of Object.entries(snapshot)) {
+    if (out[key] === undefined || out[key] === null) {
+      out[key] = value;
+    }
+  }
+  return out as T & PersistedCorrelationContext;
+}
+
+/**
+ * Extract correlation identifiers from an arbitrary record (e.g. a queue
+ * message or provider response) for restoring context in a worker.
+ */
+export function extractCorrelationIds(
+  record: Record<string, unknown> | null | undefined,
+): PersistedCorrelationContext {
+  if (!record) return {};
+  const pick = (key: string): string | undefined => {
+    const value = record[key];
+    return typeof value === 'string' && value.length > 0 ? value : undefined;
+  };
+  const out: PersistedCorrelationContext = {
+    requestId: pick('requestId') ?? pick('request_id'),
+    correlationId: pick('correlationId') ?? pick('correlation_id'),
+    bookingId: pick('bookingId') ?? pick('booking_id'),
+    operationId: pick('operationId') ?? pick('operation_id'),
+    userId: pick('userId') ?? pick('user_id'),
+    method: pick('method'),
+    path: pick('path'),
+  };
+  return Object.fromEntries(
+    Object.entries(out).filter(([, value]) => value !== undefined),
+  ) as PersistedCorrelationContext;
+}
+
 // ─── Redaction ────────────────────────────────────────────────────────────────
 
 const REDACTED = '[REDACTED]';
@@ -78,9 +202,21 @@ const PAYMENT_PAYLOAD_KEY_PATTERN = /(payment|payload|raw[_-]?body|card|billing)
 
 const MAX_DEPTH = 6;
 
+/** Header names that must never be logged regardless of nesting. */
+const SENSITIVE_HEADER_PATTERN =
+  /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-wallet-secret)$/i;
+
+/** String values that look like bearer tokens or JWTs, even under a benign key. */
+const SENSITIVE_VALUE_PATTERN =
+  /^(bearer\s+\S+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/i;
+
 function redactValue(value: unknown, depth = 0): unknown {
   if (value === null || value === undefined) return value;
   if (depth > MAX_DEPTH) return '[TRUNCATED]';
+
+  if (typeof value === 'string') {
+    return SENSITIVE_VALUE_PATTERN.test(value.trim()) ? REDACTED : value;
+  }
 
   if (Array.isArray(value)) {
     return value.map((item) => redactValue(item, depth + 1));
@@ -89,7 +225,7 @@ function redactValue(value: unknown, depth = 0): unknown {
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_KEY_PATTERN.test(key)) {
+      if (SENSITIVE_KEY_PATTERN.test(key) || SENSITIVE_HEADER_PATTERN.test(key)) {
         out[key] = REDACTED;
       } else if (PAYMENT_PAYLOAD_KEY_PATTERN.test(key) && val && typeof val === 'object') {
         // Never log full payment payloads — record only that one was present.
@@ -110,6 +246,63 @@ function redactValue(value: unknown, depth = 0): unknown {
  */
 export function redactForLogging<T extends Record<string, unknown>>(input: T): Record<string, unknown> {
   return redactValue(input) as Record<string, unknown>;
+}
+
+/**
+ * Correlation fields attached to every structured log line. Values are
+ * non-secret identifiers only; user-supplied strings are redacted first.
+ */
+export function getCorrelationFields(
+  context: RequestLogContext | undefined = getRequestContext(),
+): {
+  requestId?: string;
+  correlationId?: string;
+  bookingId?: string;
+  operationId?: string;
+} {
+  if (!context) return {};
+  const safe = (value: string | undefined): string | undefined => {
+    if (!value) return undefined;
+    const redacted = redactValue(value);
+    return typeof redacted === 'string' ? redacted : undefined;
+  };
+  return {
+    requestId: safe(context.requestId),
+    correlationId: safe(context.correlationId ?? context.requestId),
+    bookingId: safe(context.bookingId),
+    operationId: safe(context.operationId),
+  };
+}
+
+/**
+ * Emit a structured log line with correlation fields and redaction applied.
+ * All sinks (console, DB) receive only redacted data.
+ */
+export function emitStructuredLog(
+  level: 'info' | 'warn' | 'error',
+  scope: string,
+  message: string,
+  fields?: Record<string, unknown>,
+): void {
+  const context = getRequestContext();
+  const safeFields = fields ? redactForLogging(fields) : {};
+  const entry = {
+    ...safeFields,
+    ...getCorrelationFields(context),
+    method: context?.method,
+    path: context?.path,
+    userId: context?.userId,
+    timestamp: new Date().toISOString(),
+  };
+  const line = `[${scope}] ${message}`;
+  const payload = JSON.stringify(entry);
+  if (level === 'error') {
+    console.error(line, payload);
+  } else if (level === 'warn') {
+    console.warn(line, payload);
+  } else {
+    console.log(line, payload);
+  }
 }
 
 export interface BlockchainOperationLog {
@@ -165,6 +358,7 @@ class LoggingService {
     const { error: errorMsg, ...rest } = { error, ...safeInput };
     const entry = {
       ...rest,
+      ...getCorrelationFields(context),
       requestId: context?.requestId,
       correlationId,
       bookingId,
@@ -211,6 +405,7 @@ class SecurityLogger {
     const entry = {
       event,
       userId: userId ?? context?.userId,
+      ...getCorrelationFields(context),
       requestId: context?.requestId,
       method: context?.method,
       path: context?.path,
@@ -225,12 +420,14 @@ class SecurityLogger {
       console.log(`[Security:${event}]`, JSON.stringify(entry));
     }
 
-    // Persist to Supabase (best-effort)
+    // Persist to Supabase (best-effort) — only redacted metadata is stored.
     try {
       await supabase.from('security_logs').insert({
         event,
         user_id: userId || null,
-        meta_json: meta || null,
+        meta_json: safeMeta || null,
+        request_id: context?.requestId ?? null,
+        correlation_id: context?.correlationId ?? context?.requestId ?? null,
       });
     } catch {
       // non-fatal — DB table may not exist yet

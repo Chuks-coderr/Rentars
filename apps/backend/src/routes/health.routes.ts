@@ -92,15 +92,81 @@ export function toHealthStatus(result: PromiseSettledResult<boolean | null>): He
 }
 
 /**
- * GET /health — lightweight liveness probe.
- * 
- * Returns 200 if the process is running and can handle HTTP requests.
- * Does NOT check dependencies (database, Redis, RPC) — use /health/ready for that.
- * 
+ * Short timeout used for dependency probes. Kept small so orchestrator
+ * readiness checks fail fast instead of hanging on a dead dependency.
+ */
+const PROBE_TIMEOUT_MS = 2000;
+
+/**
+ * Race a probe promise against a bounded timeout. Never leaks the underlying
+ * error message — callers only ever see a generic timeout rejection.
+ */
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Probe timeout')), timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timer);
+        reject(new Error('Probe failed'));
+      }
+    );
+  });
+}
+
+/**
+ * Probe SMTP configuration/connectivity. Never throws — resolves to false on
+ * failure. SMTP is an optional integration and never affects readiness.
+ */
+export async function pingSmtp(): Promise<boolean> {
+  if (!process.env.SMTP_HOST) return false;
+  try {
+    const net = await import('node:net');
+    const port = Number(process.env.SMTP_PORT ?? 587);
+    return await new Promise<boolean>((resolve) => {
+      const socket = net.connect({ host: process.env.SMTP_HOST, port });
+      const done = (ok: boolean) => {
+        socket.removeAllListeners();
+        socket.destroy();
+        resolve(ok);
+      };
+      socket.setTimeout(PROBE_TIMEOUT_MS, () => done(false));
+      socket.once('connect', () => done(true));
+      socket.once('error', () => done(false));
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * GET /health/live — cheap liveness probe.
+ *
+ * Returns 200 as long as the process is running and able to serve HTTP.
+ * Performs NO dependency calls (no database, Redis, RPC or SMTP), so a
+ * dependency outage never causes an orchestrator to restart a healthy process.
+ *
  * Use this for:
  * - Kubernetes livenessProbe
- * - Load balancer health checks that only care if the process is alive
- * - Fast smoke tests immediately after deployment
+ * - Container / Docker HEALTHCHECK for process liveness
+ */
+router.get('/health/live', (_req: Request, res: Response) => {
+  res.status(200).json({
+    status: 'ok',
+    service: 'Rentars API 🚀',
+    version: getServiceVersion(),
+    timestamp: new Date().toISOString(),
+  });
+});
+
+/**
+ * GET /health — backwards-compatible alias for the liveness probe.
+ *
+ * Kept so existing callers and load balancers keep working; it performs no
+ * dependency checks. Use /health/ready for dependency-aware routing.
  */
 router.get('/health', (_req: Request, res: Response) => {
   res.status(200).json({
@@ -113,46 +179,34 @@ router.get('/health', (_req: Request, res: Response) => {
 
 /**
  * GET /health/ready — dependency-aware readiness probe.
- * 
- * Verifies:
- * - Database connectivity and schema compatibility
- * - Redis connectivity (if configured)
- * - Blockchain RPC status (if configured)
  *
- * Each dependency is probed concurrently with a bounded timeout.
- * Returns HTTP 503 if any required dependency is unavailable.
- * 
+ * Verifies only REQUIRED dependencies:
+ * - Database connectivity (always required)
+ * - Redis connectivity (required when REDIS_URL is configured)
+ *
+ * Optional integrations (blockchain RPC, SMTP) are reported separately and
+ * never make the service unready. Each probe runs concurrently with a short
+ * bounded timeout. Returns HTTP 503 if any required dependency is unavailable.
+ *
+ * Responses are safe for public exposure: no URLs, credentials, hostnames or
+ * internal network details are included.
+ *
  * Use this for:
  * - Kubernetes readinessProbe
- * - Post-deploy verification that all dependencies are healthy
- * - Monitoring alerts for degraded service
+ * - Load balancer traffic routing
+ * - Post-deploy verification that required dependencies are healthy
  */
 router.get('/health/ready', async (_req: Request, res: Response) => {
-  const PROBE_TIMEOUT_MS = 5000;
-
-  const withTimeout = <T>(promise: Promise<T>, timeoutMs: number): Promise<T> => {
-    return Promise.race([
-      promise,
-      new Promise<T>((_, reject) =>
-        setTimeout(() => reject(new Error('Probe timeout')), timeoutMs)
-      ),
-    ]);
-  };
-
-  const [databaseResult, redisResult, blockchainResult] = await Promise.allSettled([
+  const [databaseResult, redisResult] = await Promise.allSettled([
     withTimeout(pingDatabase(), PROBE_TIMEOUT_MS),
     process.env.REDIS_URL
       ? withTimeout(pingRedis(), PROBE_TIMEOUT_MS)
       : Promise.resolve(null),
-    process.env.STELLAR_RPC_URL
-      ? withTimeout(getRpcHealth(), PROBE_TIMEOUT_MS)
-      : Promise.resolve(null),
   ]);
 
-  const checks: Record<'database' | 'redis' | 'blockchain', HealthStatus> = {
+  const checks: Record<'database' | 'redis', HealthStatus> = {
     database: toHealthStatus(databaseResult),
     redis: toHealthStatus(redisResult),
-    blockchain: toHealthStatus(blockchainResult),
   };
 
   // Validate the contract registry inline so the readiness probe catches any
@@ -161,11 +215,11 @@ router.get('/health/ready', async (_req: Request, res: Response) => {
   const contractRegistryStatus: HealthStatus =
     registryErrors.length === 0 ? 'ok' : 'error';
 
-  // Database is always required; others are optional
-  const notReady = checks.database === 'error' ||
-    (process.env.REDIS_URL && checks.redis === 'error');
-
-  const escrowProvider = getEscrowProviderHealth(checks.blockchain);
+  // Database is always required; Redis is required only when configured.
+  // Optional integrations never affect readiness.
+  const notReady =
+    checks.database === 'error' ||
+    (Boolean(process.env.REDIS_URL) && checks.redis === 'error');
 
   res.status(notReady ? 503 : 200).json({
     status: notReady ? 'not_ready' : 'ready',
@@ -179,34 +233,38 @@ router.get('/health/ready', async (_req: Request, res: Response) => {
         contractRegistryErrors: registryErrors.map((e) => `${e.contract}.${e.field}: ${e.message}`),
       }),
     },
-    providers: {
-      escrow: escrowProvider,
-    },
   });
 });
 
 /**
- * GET /health/providers — operational signal for escrow provider availability
- * and deferred-operation reconciliation state.
+ * GET /health/providers — operational signal for OPTIONAL integrations.
  *
- * Always returns 200 so operators can read the current state even while the
- * provider is unavailable; consumers should inspect `providers.escrow`.
+ * Reports blockchain/escrow provider availability and SMTP status separately
+ * from readiness. Always returns 200 so operators can read the current state
+ * even while an optional provider is unavailable; consumers should inspect
+ * `providers.escrow` and `providers.smtp`.
+ *
+ * Responses are redacted: no endpoint URLs, credentials or internal network
+ * details are exposed.
  */
 router.get('/health/providers', async (_req: Request, res: Response) => {
-  const PROBE_TIMEOUT_MS = 5000;
-
   let blockchainStatus: HealthStatus = 'not_configured';
   if (process.env.STELLAR_RPC_URL) {
     try {
-      const healthy = await Promise.race([
-        getRpcHealth(),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Probe timeout')), PROBE_TIMEOUT_MS)
-        ),
-      ]);
+      const healthy = await withTimeout(getRpcHealth(), PROBE_TIMEOUT_MS);
       blockchainStatus = healthy ? 'ok' : 'error';
     } catch {
       blockchainStatus = 'error';
+    }
+  }
+
+  let smtpStatus: HealthStatus = 'not_configured';
+  if (process.env.SMTP_HOST) {
+    try {
+      const healthy = await withTimeout(pingSmtp(), PROBE_TIMEOUT_MS);
+      smtpStatus = healthy ? 'ok' : 'error';
+    } catch {
+      smtpStatus = 'error';
     }
   }
 
@@ -217,6 +275,9 @@ router.get('/health/providers', async (_req: Request, res: Response) => {
     timestamp: new Date().toISOString(),
     providers: {
       escrow: getEscrowProviderHealth(blockchainStatus),
+      smtp: {
+        availability: smtpStatus === 'not_configured' ? 'not_configured' : smtpStatus === 'ok' ? 'available' : 'unavailable',
+      },
     },
   });
 });

@@ -29,7 +29,24 @@ The exit status is `0` only when every check passes.
 | RTO (`recovery.rto_seconds`) | Seconds from the start of `pg_restore` until validation completes |
 | Backup age (`recovery.backup_age_seconds`) | Seconds between the moment the backup was taken and the moment the drill finished. This bounds the data-loss window (RPO) at the time of the drill. |
 
-The RPO a production deployment can actually achieve is determined by how often backups run. Backup age reported by the drill shows whether the most recent backup is within that interval.
+The RPO a production deployment can actually achieve is determined by how often
+backups run. Backup age reported by the drill shows whether the most recent
+backup is within that interval.
+
+### Recovery objectives and owner table
+
+The authoritative RPO/RTO targets and owner assignments are in
+`docs/BACKUP_RESTORE_TARGETS.md`. The drill enforces them through two
+environment variables:
+
+| Variable | Default | Meaning |
+|---------|--------|--------|
+| `DRILL_RPO_SECONDS` | `86400` (24 h) | Drill fails when the backup file is older than this many seconds. |
+| `DRILL_RTO_SECONDS` | `1800` (30 min) | Drill fails when restore + all validation checks take longer than this. |
+
+Both variables are set explicitly in the scheduled `restore-drill.yml` workflow
+and in the `ci.yml` restore-drill job so a configuration drift is caught
+immediately.
 
 ## Configuration
 
@@ -100,6 +117,7 @@ The `restore-drill` job:
 
 ## See Also
 
+- [docs/BACKUP_RESTORE_TARGETS.md](./BACKUP_RESTORE_TARGETS.md): RPO/RTO targets, owner table, and drill schedule evidence
 - [DEPLOYMENT.md](../DEPLOYMENT.md): deployment procedures and rollback
 - [admin-runbooks.md](./admin-runbooks.md): operational runbooks
 - PostgreSQL [pg_dump documentation](https://www.postgresql.org/docs/current/app-pgdump.html)

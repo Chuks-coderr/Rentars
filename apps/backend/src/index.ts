@@ -54,10 +54,7 @@ import { validateStellarNetworkConfig } from './blockchain/networkConfig.js';
 import { startSyncScheduler } from './services/cleanup-schedular.js';
 import { startRateRefreshLoop } from './services/exchangeRate.service.js';
 import { startProbeScheduler, stopProbeScheduler } from './services/probe-scheduler.js';
-import {
-  getProviderHealthSnapshot,
-  getReconciliationStatus,
-} from './services/providerHealth.service.js';
+import { healthProbeRouter } from './routes/health.routes.js';
 
 // ── Validate blockchain config early (before the server binds) ────────────────
 const configErrors = validateBlockchainConfig();
@@ -161,6 +158,12 @@ export const app = express();
 // that reads req.ip (notably the rate limiter below).
 app.set('trust proxy', resolveTrustProxy(process.env.TRUST_PROXY));
 
+// ── 0. Liveness / readiness probes ────────────────────────────────────────────
+// Mounted before auth, CSRF, rate limiting, body parsing and request logging so
+// orchestrators can probe the process cheaply and without consuming rate-limit
+// budget. Responses are redacted (no credentials, hosts or internal addresses).
+app.use(healthProbeRouter);
+
 // ── 1. Security headers (must be first — applies to every response) ───────────
 app.use(securityMiddleware);
 
@@ -181,6 +184,14 @@ app.use((req, res, next) => {
   express.json({ limit: JSON_BODY_LIMIT })(req, res, next);
 });
 
+// Probe paths are handled by healthProbeRouter before this point; nothing below
+// should ever see them, but guard against accidental re-mounting.
+const PROBE_PATHS = new Set(['/health', '/health/live', '/health/ready', '/health/providers']);
+app.use((req, res, next) => {
+  if (PROBE_PATHS.has(req.path)) return res.status(404).end();
+  next();
+});
+
 // ── 6. CSRF token generation (for safe GET/HEAD/OPTIONS requests) ──────────────
 app.use(csrfTokenMiddleware);
 
@@ -188,6 +199,7 @@ app.use(csrfTokenMiddleware);
 app.use(csrfMiddleware);
 
 // ── 8. Rate limiting (mounted after trust proxy so req.ip is trustworthy) ─────
+// Probe endpoints are mounted earlier and therefore never reach the limiter.
 app.use(rateLimiter);
 
 // ── 8b. Session revocation guard (rejects tokens issued before a password reset / logout-all) ──
@@ -197,26 +209,26 @@ app.use(sessionRevocationGuard);
 app.use(timeoutMiddleware);
 
 // ── 10. Structured request logging ─────────────────────────────────────────────
-app.use(requestLoggingMiddleware);
+// Probe traffic is excluded to avoid log noise from orchestrator polling.
+app.use((req, res, next) => {
+  if (PROBE_PATHS.has(req.path)) return next();
+  requestLoggingMiddleware(req, res, next);
+});
 
 // ── 11. Metrics collection (must be before routes to record all requests) ──────
-app.use(metricsMiddleware);
+// Probe requests are skipped so liveness/readiness polling does not skew
+// application latency and error-rate metrics.
+app.use((req, res, next) => {
+  if (PROBE_PATHS.has(req.path)) return next();
+  metricsMiddleware(req, res, next);
+});
 
 // ── 12. /metrics scrape endpoint ───────────────────────────────────────────────
 app.use(metricsRouter);
 
 // ── 12b. Provider health / reconciliation status endpoint ──────────────────────
-// Exposes the escrow-provider circuit breaker state and pending reconciliation
-// work so operators can distinguish "provider unavailable" from "payment
-// failed" without inspecting logs.
-app.get('/health/providers', (_req, res) => {
-  res.json({
-    status: 'ok',
-    network: env.STELLAR_NETWORK,
-    providers: getProviderHealthSnapshot(),
-    reconciliation: getReconciliationStatus(),
-  });
-});
+// Served by healthProbeRouter (mounted above) so the probe surface lives in one
+// place and stays free of auth, CSRF and rate limiting.
 
 // ── 13. Application routes ────────────────────────────────────────────────────
 app.use(routes);
@@ -252,13 +264,22 @@ async function startServer(): Promise<void> {
 
   // ── Graceful shutdown ─────────────────────────────────────────────────────
 
+  let shuttingDown = false;
+
   function gracefulShutdown(signal: string): void {
+    if (shuttingDown) return;
+    shuttingDown = true;
+
     structuredLog({
       level: 'info',
       message: `Received ${signal}, starting graceful shutdown`,
       timestamp: new Date().toISOString(),
       signal,
     });
+
+    // Flip readiness to 503 immediately so orchestrators stop routing traffic
+    // here while in-flight requests drain. Liveness stays 200 until exit.
+    app.locals.shuttingDown = true;
 
     stopProbeScheduler();
 

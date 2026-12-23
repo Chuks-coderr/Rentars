@@ -30,6 +30,11 @@ export default function BookingError({ error, reset }: BookingErrorProps) {
       <p id="booking-error-description" className="text-sm text-gray-600">
         {t('booking.error.description')}
       </p>
+      {error.digest ? (
+        <p className="text-xs text-gray-500">
+          {t('booking.error.reference', { digest: error.digest })}
+        </p>
+      ) : null}
       <div className="flex flex-col gap-2 sm:flex-row">
         <button
           ref={retryRef}
