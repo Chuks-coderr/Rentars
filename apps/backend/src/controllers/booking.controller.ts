@@ -847,7 +847,9 @@ export async function raiseDispute(req: Request, res: Response): Promise<void> {
 /**
  * POST /api/v1/bookings/:id/dispute/resolve
  *
- * Resolve a dispute on a booking. Only admins/moderators may resolve disputes.
+ * Admin/moderator dispute resolution. Records the explicit decision and
+ * reports the settlement state separately — a recorded decision never implies
+ * the refund/release has completed (#1175).
  */
 export async function resolveDispute(req: Request, res: Response): Promise<void> {
   const authUser = (req as Request & { user?: { id: string; role?: string } }).user;
@@ -857,22 +859,43 @@ export async function resolveDispute(req: Request, res: Response): Promise<void>
     return;
   }
 
-  const { resolution, admin_notes } = req.body as {
-    resolution: 'refund_tenant' | 'release_to_host';
+  const body = req.body as {
+    outcome?: 'refund_tenant' | 'release_to_host' | 'split';
+    resolution?: 'refund_tenant' | 'release_to_host';
+    resolution_note?: string;
     admin_notes?: string;
+    payment_consequence?: 'refund' | 'release' | 'split' | 'none';
+    evidence_refs?: string[];
   };
+
+  const outcome = body.outcome ?? body.resolution ?? 'release_to_host';
+  const reasoning = body.resolution_note ?? body.admin_notes;
+  const paymentConsequence = body.payment_consequence
+    ?? (outcome === 'split' ? 'split' : undefined);
 
   const result = await bookingService.resolveDispute(
     req.params.id,
-    authUser.id,
-    resolution,
-    admin_notes,
-    authUser.role
+    { id: authUser.id, role: authUser.role },
+    {
+      outcome,
+      reasoning,
+      evidenceRefs: body.evidence_refs,
+      paymentConsequence,
+    },
   );
 
   if (!result.success) {
-    const statusCode = result.statusCode ?? (result.error?.startsWith('Forbidden') ? 403 : 400);
-    res.status(statusCode).json({ error: result.error });
+    const statusCode = result.statusCode
+      ?? (result.code === 'DISPUTE_CONFLICTING_REVIEWER' || result.code === 'DISPUTE_REVIEWER_MISMATCH'
+        ? 409
+        : result.error?.startsWith('Forbidden') ? 403
+        : result.error === 'Booking not found' ? 404
+        : 400);
+    res.status(statusCode).json({
+      error: result.error,
+      code: result.code ?? undefined,
+      settlement_state: 'pending',
+    });
     return;
   }
 

@@ -7,7 +7,6 @@ import {
   createBooking,
   declineModification,
   deleteBooking,
-  disputeBooking,
   getBooking,
   getBookingCalendar,
   getBookingReceipt,
@@ -103,11 +102,6 @@ router.post('/:id/confirm', authenticate, confirmBooking);
 // POST /api/v1/bookings/:id/complete
 // Tenant marks stay as completed → status: Completed
 router.post('/:id/complete', authenticate, completeBooking);
-
-// POST /api/v1/bookings/:id/dispute
-// Tenant raises a dispute → status: Disputed (escrow held)
-// Body: { reason?: string }
-router.post('/:id/dispute', authenticate, disputeBooking);
 
 // POST /api/v1/bookings/:id/cancel
 // Tenant cancels a booking → refund computed from booking-time snapshot → escrow settled → both parties notified
