@@ -828,7 +828,7 @@ npm run test:a11y:ci
 
 Complete manual matrix below. All critical items must PASS before release.
 
-**Matrix:** See `a11y-manual-matrix.ts`
+**Matrix:** See [`docs/A11Y_MANUAL_MATRIX.md`](docs/A11Y_MANUAL_MATRIX.md)
 
 **Review Process:**
 1. Test with keyboard only (no mouse)
@@ -878,7 +878,7 @@ jobs:
       - name: Request manual accessibility review
         run: |
           echo "⚠️ Manual accessibility review required before merge"
-          echo "See: a11y-manual-matrix.ts"
+          echo "See: docs/A11Y_MANUAL_MATRIX.md"
 ```
 
 ---
