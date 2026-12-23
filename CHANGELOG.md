@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added — 2026-12-19
+
+- Scheduled `search-plan-validation` workflow (weekly + on demand) plus a SQL-driven search query-plan benchmark under `apps/backend/tests/db/`: applies the full migration chain to an isolated Postgres, seeds a reproducible synthetic dataset (20k properties with varied geography, price, and amenities; 4k spread + 150 hot-property bookings), and asserts broad EXPLAIN invariants — expected index resolution and no sequential scans — for full-text, geospatial radius, amenities, price-range, combined-filter, and booking-availability queries. See `apps/backend/tests/db/README.md`.
+- `docs/A11Y_MANUAL_MATRIX.md`: 36-row manual accessibility sign-off matrix (keyboard, 200 % zoom, screen reader, contrast/focus per core flow) backing the launch gate; automated axe passes explicitly do not satisfy it.
+
+### Changed — 2026-12-19
+
+- Playwright project names are now canonical across config, scripts, and CI (`chromium`, `mobile-chrome`, `mobile-safari`, `firefox`, `webkit`, plus the `responsive-*` visual-regression projects). Web e2e package scripts reference only existing spec files, `yarn e2e` defaults to Chromium-only for contributor speed, and the booking spec navigates the real `/property/[id]` route.
+- Accessibility keyboard tests assert real behaviour (focus lands on interactive elements with a visible focus indicator; the login submit button is Tab-reachable and Enter activates the form) instead of passing vacuously.
+- Migration chain parity restored: `apps/backend/database/setup.sql` now includes every migration file (114/114, including `00100_create_exec_explain_rpc.sql` previously absent) and `migrations.lock.json` covers every file with LF-normalized checksums.
+- Capability matrix rows cite verifiable evidence only (CI job names, real spec files, runbook paths), name a section owner per capability area, and add search query-plan benchmark rows; mainnet/testnet distinctions unchanged.
+- Contributor guide corrected: stale lockfile note replaced with per-installer lockfile guidance (root/web yarn, backend bun, web Docker npm), pre-commit hook reality documented, CI job table completed (contract tests, accessibility audit, search rollout/plan validation, restore drill), and unrelated appended spec text removed. Stale root `package-lock.json` and `ARCHITECTURE.md.dispute.tmp` removed.
+- Removed stray appended bash content from `scripts/validate-changelog.ts` that broke the release-validation CI job; the canonical copy remains `scripts/synthetic-checks.sh`.
+
 ### Security — 2026-11-20
 
 #### #911 — Account email verification end to end

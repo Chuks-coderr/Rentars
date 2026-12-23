@@ -50,7 +50,10 @@ import {
   listDisputes,
   getDisputeEvidence,
   getDisputeTimeline,
+  assignDisputeReviewerHandler,
+  recordDisputeDecisionHandler,
   resolveDispute,
+  reopenDisputeHandler,
   // Dashboard
   getDashboard,
   // Audit logs
@@ -124,16 +127,47 @@ router.get(
   getEscrowReconciliationHandler,
 );
 
-// ── Disputes ──────────────────────────────────────────────────────────────────
+// ── Disputes (#1175) ──────────────────────────────────────────────────────────
 // Scope: admin:disputes:read    → admin, moderator, support, finance
+// Scope: admin:disputes:evidence → admin, moderator (evidence is admin-only)
 // Scope: admin:disputes:resolve → admin, moderator (HIGH-RISK — dual approval required)
+//
+// Administration is staged so each step is auditable on its own:
+//   GET  /disputes                     list disputes with decision vs settlement state
+//   GET  /disputes/:id/timeline        full decision/status dossier (admin-only)
+//   GET  /disputes/:id/evidence        evidence attachments (admin-only, audited)
+//   POST /disputes/:id/assign          assign the responsible reviewer
+//   POST /disputes/:id/decision        record the decision — no funds move
+//   POST /disputes/:id/resolve         decision + settlement attempt (verified separately)
+//   POST /disputes/:id/reopen          reopen when settlement is not verified
 router.get('/disputes', requireScope('admin:disputes:read'), listDisputes);
 // Evidence access is restricted to authorized administrators (#980).
 router.get('/disputes/:id/evidence', requireScope('admin:disputes:evidence'), getDisputeEvidence);
 // Auditable decision/status timeline for a dispute (#980).
 router.get('/disputes/:id/timeline', requireScope('admin:disputes:read'), getDisputeTimeline);
-// Resolution uses the explicit decision payload (evidence, reviewer, decision, payment consequence).
+// Evidence access is restricted to authorized administrators (#1175/#980).
+router.get(
+  '/disputes/:id/evidence',
+  requireScope('admin:disputes:evidence'),
+  getDisputeEvidence,
+);
+router.post(
+  '/disputes/:id/assign',
+  requireScope('admin:disputes:resolve'),
+  assignDisputeReviewerHandler,
+);
+// Decision recording is separated from refund/release completion (#1175).
+router.post(
+  '/disputes/:id/decision',
+  requireScope('admin:disputes:resolve'),
+  recordDisputeDecisionHandler,
+);
 router.post('/disputes/:id/resolve', requireScope('admin:disputes:resolve'), resolveDispute);
+router.post(
+  '/disputes/:id/reopen',
+  requireScope('admin:disputes:resolve'),
+  reopenDisputeHandler,
+);
 
 // ── Rate-limit summary ────────────────────────────────────────────────────────
 // Scope: admin:ratelimits:read → admin, support

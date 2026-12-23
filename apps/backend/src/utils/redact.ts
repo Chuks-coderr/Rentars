@@ -65,33 +65,7 @@ const MAX_STRING_LENGTH = 500;
  *     authorization, cookie, x-api-key, x-auth-token
  */
 export const SENSITIVE_FIELD_PATTERN =
-  /^(password|passwd|pass|secret|token|key|seed|mnemonic|pin|cvv|cvc|otp|private|signing|api_?key|auth_?key|refresh_?token|access_?token|card_?num(?:ber)?|pan|expir(?:y|ation)|account_?num(?:ber)?|routing_?num(?:ber)?|iban|bic|ssn|tax_?id|drivers?_?licen[sc]e|national_?id|passport|phone|dob|date_?of_?birth|body|payload|raw|content|message|text|authorization|cookie|x-api-key|x-auth-token|smtp_?pass|trustless_?work_?api_?key|supabase_?service_?role_?key|jwt_?secret|metrics_?token|hcaptcha_?secret|smtp|wallet_?secret|wallet_?key|wallet_?seed|wallet_?mnemonic|secret_?key|private_?key|signing_?key|seed_?phrase|recovery_?phrase|payment_?payload|payment_?details|payment_?method|payment_?data|card_?details|card_?holder|cardholder|billing_?details|bank_?account|wallet_?credentials|credentials|auth_?header|set-cookie|proxy-authorization)$/i;
-
-/**
- * Correlation identifiers that must always survive redaction so an operator can
- * trace a request through the API, queue records, and workers.  These are
- * non-secret opaque IDs and are explicitly exempt from the sensitive pattern.
- */
-export const CORRELATION_ID_FIELDS = [
-  'requestId',
-  'correlationId',
-  'bookingId',
-  'operationId',
-  'traceId',
-  'spanId',
-  'jobId',
-  'retryAttempt',
-  'idempotencyKey',
-] as const;
-
-const CORRELATION_FIELD_SET = new Set<string>(
-  CORRELATION_ID_FIELDS.map((field) => field.toLowerCase()),
-);
-
-/** True when a field name is an allowlisted correlation identifier. */
-export function isCorrelationField(fieldName: string): boolean {
-  return CORRELATION_FIELD_SET.has(fieldName.toLowerCase());
-}
+  /^(?:.*(?:password|passwd|secret|token|email|key|card_?num(?:ber)?|routing_?num(?:ber)?|account_?num(?:ber)?)|.*_pass|pass|seed|mnemonic|pin|cvv|cvc|otp|private|signing|pan|expir(?:y|ation)|iban|bic|ssn|tax_?id|drivers?_?licen[sc]e|national_?id|passport|phone|dob|date_?of_?birth|body|payload|raw|content|message|text|authorization|cookie|x-api-key|x-auth-token|smtp)$/i;
 
 // ── Value-pattern redaction ───────────────────────────────────────────────────
 

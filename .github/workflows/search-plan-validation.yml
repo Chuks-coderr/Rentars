@@ -1,0 +1,93 @@
+name: Search Plan Validation
+
+# Scheduled validation of search query-plan invariants (#search-benchmark).
+#
+# Applies the full migration chain to an isolated supabase/postgres service
+# container, seeds a reproducible synthetic dataset (varied geography, price,
+# amenities — no production data), and asserts EXPLAIN-level invariants for the
+# principal search combinations:
+#   full-text (GIN search_vector), radius (GIST location), amenities (GIN),
+#   price range (B-tree), combined filters, and booking availability overlap.
+#
+# Assertions are broad plan properties (index-name regex, absence of Seq Scan),
+# never exact cost numbers, so PostgreSQL minor-version cost changes do not
+# flip the job. Rerun this after any material schema or index change and
+# investigate any Seq Scan that appears for a selective query.
+#
+# Local reproduction (same sequence):
+#   docker run -d -e POSTGRES_PASSWORD=postgres -p 55433:5432 supabase/postgres:15.6.1.117
+#   cd apps/backend/tests/db
+#   PGHOST=127.0.0.1 PGPORT=55433 PGUSER=postgres PGPASSWORD=postgres \
+#     SEARCH_BENCH_ROWS=20000 ./run-search-plan-benchmark.sh
+
+on:
+  schedule:
+    # Weekly, Monday 04:00 UTC — off-peak for CI capacity.
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: 'Seeded property rows (bigger = stricter plan pressure)'
+        required: false
+        default: '20000'
+
+jobs:
+  search-plan-benchmark:
+    name: Search Query-Plan Benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: supabase/postgres:15.6.1.117
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: 5432
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      SEARCH_BENCH_ROWS: ${{ github.event.inputs.rows || '20000' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify PostgreSQL infrastructure (bounded readiness wait)
+        run: |
+          set -euo pipefail
+          if ! timeout 60 bash -c \
+            'until PGPASSWORD=postgres psql -h 127.0.0.1 -U postgres -d postgres -c "\q" >/dev/null 2>&1; do sleep 2; done'; then
+            echo "::error::SETUP FAILURE: PostgreSQL service is unreachable within 60 s."
+            exit 1
+          fi
+          echo "PostgreSQL service is healthy."
+
+      - name: Run search plan benchmark
+        working-directory: apps/backend/tests/db
+        run: ./run-search-plan-benchmark.sh
+
+      - name: Emit job summary
+        if: always()
+        run: |
+          {
+            echo "## Search Query-Plan Benchmark"
+            echo ""
+            echo "| Field | Value |"
+            echo "|-------|-------|"
+            echo "| Seeded property rows | ${SEARCH_BENCH_ROWS} |"
+            echo "| Spread bookings | 4000 |"
+            echo "| Hot-property bookings | 150 |"
+            echo "| Scenarios | full-text, radius, amenities, price range, combined filters, booking availability overlap |"
+            echo "| Assertion style | index-name regex + no Seq Scan (default planner and enable_seqscan=off backstop) |"
+            echo "| Companion JS benchmark | \`cd apps/backend && bun run test:search-benchmark\` |"
+            echo "| Job status | ${{ job.status }} |"
+          } >> "$GITHUB_STEP_SUMMARY"

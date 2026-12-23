@@ -11,6 +11,7 @@ import {
 } from '@/lib/bookingActionMatrix';
 import DisputeButton from './DisputeButton';
 import DisputeModal from './DisputeModal';
+import DisputeTimelineCard from './DisputeTimelineCard';
 
 interface Props {
   booking: Booking;
@@ -282,6 +283,13 @@ export default function BookingLifecycleActions({ booking, onBookingUpdated }: P
           </div>
         </div>
       )}
+
+      {/* Participant-safe dispute timeline (#1175): shows the documented
+          outcome and the separately-tracked payment action state whenever a
+          dispute exists on this booking. */}
+      {['disputed', 'completed', 'cancelled'].includes(
+        String(booking.status ?? '').toLowerCase(),
+      ) && <DisputeTimelineCard bookingId={booking.id} />}
 
       {/* Dispute Modal */}
       <DisputeModal

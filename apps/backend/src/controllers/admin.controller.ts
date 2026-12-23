@@ -856,7 +856,32 @@ export async function getEscrowReconciliationHandler(req: AdminRequest, res: Res
   res.json({ booking, attempts: attempts ?? [] });
 }
 
-// ─── Dispute management ───────────────────────────────────────────────────────
+// ─── Dispute management (#1175) ──────────────────────────────────────────────
+//
+// Dispute administration is split into explicit, auditable steps:
+//   assign reviewer → record decision (evidence + reasoning + payment
+//   consequence) → settle (refund/release verified separately) → reopen on
+//   failed settlement. A decision NEVER implies the money moved; the admin
+//   list/timeline always shows decision and settlement state apart.
+
+const assignDisputeReviewerSchema = z.object({
+  reviewer_id: z.string().uuid('reviewer_id must be a valid UUID'),
+});
+
+const disputeDecisionSchema = z.object({
+  outcome: z.enum(['refund_tenant', 'release_to_host', 'split']),
+  resolution_note: z
+    .string()
+    .min(10, 'resolution_note must be at least 10 characters')
+    .max(2000),
+  payment_consequence: z.enum(['refund', 'release', 'split', 'none']).optional(),
+  evidence_refs: z
+    .array(z.string().uuid('evidence_refs entries must be UUIDs'))
+    .max(50)
+    .optional(),
+});
+
+const resolveDisputeAdminSchema = disputeDecisionSchema;
 
 const resolveDisputeSchema = z
   .object({
@@ -868,9 +893,34 @@ const resolveDisputeSchema = z
   })
   .strict();
 
+/** Map DisputeDecisionError / service codes onto HTTP responses. */
+function sendDisputeError(
+  res: Response,
+  failure: { error?: unknown; statusCode?: number; code?: string },
+): void {
+  const err = failure.error as DisputeDecisionError | string | undefined;
+  const status =
+    failure.statusCode
+    ?? (err instanceof DisputeDecisionError ? err.statusCode : undefined)
+    ?? 400;
+  const code =
+    failure.code
+    ?? (err instanceof DisputeDecisionError ? err.code : undefined)
+    ?? 'DISPUTE_ERROR';
+  const message =
+    err instanceof DisputeDecisionError || typeof err === 'string'
+      ? String(err instanceof DisputeDecisionError ? err.message : err)
+      : 'Dispute operation failed';
+
+  res.status(status).json({ error: { code, message } });
+}
+
 /**
  * GET /api/v1/admin/disputes
- * List open disputes.
+ *
+ * Lists disputes with their decision and settlement state reported separately,
+ * so the console can always show "decision recorded" apart from "settlement
+ * verified".
  */
 export async function listDisputes(req: AdminRequest, res: Response): Promise<void> {
   if (!(await enforceOperation(req, res, 'disputes:read'))) return;
@@ -879,10 +929,15 @@ export async function listDisputes(req: AdminRequest, res: Response): Promise<vo
   const limit = Math.min(100, Math.max(1, Number(req.query.limit ?? 20)));
   const offset = (page - 1) * limit;
 
-  const { data, error, count } = await supabase
+  // Open disputes = disputed bookings whose settlement has not been verified.
+  const { data: bookings, error, count } = await supabase
     .from('bookings')
-    .select('id, property_id, user_id, status, check_in, check_out, total_price, created_at', { count: 'exact' })
-    .eq('status', 'disputed')
+    .select(
+      'id, property_id, user_id, status, dispute_status, check_in, check_out, total_price, created_at',
+      { count: 'exact' },
+    )
+    .in('status', ['Disputed', 'Completed', 'Cancelled'])
+    .in('dispute_status', ['raised', 'under_review', 'decision_recorded', 'settlement_failed'])
     .order('created_at', { ascending: false })
     .range(offset, offset + limit - 1);
 
@@ -891,7 +946,80 @@ export async function listDisputes(req: AdminRequest, res: Response): Promise<vo
     return;
   }
 
-  res.json({ data, meta: { page, limit, total: count ?? 0 } });
+  const rows = (bookings ?? []) as Array<{
+    id: string;
+    property_id: string | null;
+    user_id: string | null;
+    status: string | null;
+    dispute_status: string | null;
+    check_in: string | null;
+    check_out: string | null;
+    total_price: number | null;
+    created_at: string | null;
+  }>;
+
+  const bookingIds = rows.map((row) => row.id);
+  const [disputesResult, decisionsResult] = await Promise.all([
+    bookingIds.length
+      ? supabase
+          .from('disputes')
+          .select(
+            'booking_id, status, assigned_reviewer_id, opened_at, under_review_at, decided_at, resolved_at',
+          )
+          .in('booking_id', bookingIds)
+      : Promise.resolve({ data: [], error: null }),
+    bookingIds.length
+      ? supabase.from('dispute_decisions').select('*').in('booking_id', bookingIds)
+      : Promise.resolve({ data: [], error: null }),
+  ]);
+
+  if (disputesResult.error || decisionsResult.error) {
+    res.status(500).json({
+      error: {
+        code: 'DB_ERROR',
+        message: disputesResult.error?.message ?? decisionsResult.error?.message ?? 'unknown',
+      },
+    });
+    return;
+  }
+
+  const disputeByBooking = new Map(
+    ((disputesResult.data ?? []) as Array<{
+      booking_id: string;
+      status: string | null;
+      assigned_reviewer_id: string | null;
+      opened_at: string | null;
+      under_review_at: string | null;
+      decided_at: string | null;
+      resolved_at: string | null;
+    }>).map((row) => [row.booking_id, row]),
+  );
+  const decisionByBooking = new Map(
+    ((decisionsResult.data ?? []) as unknown as Array<{
+      booking_id: string;
+      reviewer_id: string;
+      reviewer_role?: string | null;
+      decision: string;
+      reasoning?: string | null;
+      evidence_refs?: string[] | null;
+      payment_consequence?: string | null;
+      settlement_status: string;
+      settlement_reference?: string | null;
+      settlement_error?: string | null;
+      settled_at?: string | null;
+      created_at: string;
+    }>).map((row) => [row.booking_id, row]),
+  );
+
+  const data = rows.map((row) =>
+    buildDisputeAdminListItem(
+      row,
+      (disputeByBooking.get(row.id) as Parameters<typeof buildDisputeAdminListItem>[1]) ?? null,
+      (decisionByBooking.get(row.id) as Parameters<typeof buildDisputeAdminListItem>[2]) ?? null,
+    ),
+  );
+
+  res.json({ data, meta: { page, limit, total: count ?? data.length } });
 }
 
 /**
@@ -915,7 +1043,7 @@ export async function resolveDispute(req: AdminRequest, res: Response): Promise<
     return;
   }
 
-  const parsed = resolveDisputeSchema.safeParse(req.body);
+  const parsed = assignDisputeReviewerSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: { code: 'VALIDATION_ERROR', details: parsed.error.flatten().fieldErrors } });
     return;
@@ -933,8 +1061,23 @@ export async function resolveDispute(req: AdminRequest, res: Response): Promise<
     res.status(500).json({ error: { code: 'DB_ERROR', message: loadError.message } });
     return;
   }
-  if (!booking) {
-    res.status(404).json({ error: { code: 'NOT_FOUND', message: 'Booking not found' } });
+
+  res.json({ data: result.data });
+}
+
+/**
+ * POST /api/v1/admin/disputes/:id/decision
+ *
+ * Records the dispute DECISION only: reviewer, outcome, reasoning, evidence
+ * references and the intended payment consequence. No funds move here; the
+ * settlement state stays pending until the refund/release path verifies it.
+ */
+export async function recordDisputeDecisionHandler(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'disputes:resolve'))) return;
+
+  const id = getRouteId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: { code: 'INVALID_ID', message: 'Dispute ID is required' } });
     return;
   }
 
@@ -979,7 +1122,7 @@ export async function resolveDispute(req: AdminRequest, res: Response): Promise<
 
   await auditLogger.log({
     actorId: req.adminId,
-    action: 'dispute.resolve',
+    action: 'dispute.decision_recorded',
     resourceType: 'dispute',
     resourceId: id,
     ip: req.ip,
@@ -1073,6 +1216,17 @@ export async function getDisputeEvidence(req: AdminRequest, res: Response): Prom
     success: true,
     meta: { admin_role: req.adminRole ?? null, item_count: data?.length ?? 0 },
   });
+}
+
+/**
+ * POST /api/v1/admin/disputes/:id/resolve
+ *
+ * Records the decision and then attempts settlement. The response reports the
+ * decision and the settlement state separately: a `pending` or `failed`
+ * settlement leaves the dispute open even though the decision stands.
+ */
+export async function resolveDispute(req: AdminRequest, res: Response): Promise<void> {
+  if (!(await enforceOperation(req, res, 'disputes:resolve'))) return;
 
   res.json({ booking_id: id, evidence: data ?? [] });
 }

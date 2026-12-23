@@ -1,0 +1,143 @@
+name: Dependency Audit
+
+# Runs on every PR that touches a manifest or lockfile, and nightly.
+# Reports actionable package name + severity for every finding at or above
+# the configured threshold.  See docs/PACKAGE_MANAGERS.md and DEPLOYMENT.md §7.10.
+
+on:
+  push:
+    branches: [main, master, develop]
+    paths:
+      - 'apps/backend/package.json'
+      - 'apps/backend/bun.lock'
+      - 'apps/backend/bun.lockb'
+      - 'apps/web/package.json'
+      - 'apps/web/yarn.lock'
+      - 'apps/contracts/Cargo.toml'
+      - 'apps/contracts/**/Cargo.toml'
+      - 'apps/contracts/Cargo.lock'
+      - '.github/workflows/dependency-audit.yml'
+  pull_request:
+    paths:
+      - 'apps/backend/package.json'
+      - 'apps/backend/bun.lock'
+      - 'apps/backend/bun.lockb'
+      - 'apps/web/package.json'
+      - 'apps/web/yarn.lock'
+      - 'apps/contracts/Cargo.toml'
+      - 'apps/contracts/**/Cargo.toml'
+      - 'apps/contracts/Cargo.lock'
+      - '.github/workflows/dependency-audit.yml'
+  schedule:
+    # Nightly at 03:00 UTC to catch newly published advisories
+    - cron: '0 3 * * *'
+
+jobs:
+  # ── Backend (Bun) ────────────────────────────────────────────────────────────
+  audit-backend:
+    name: Audit — Backend (Bun)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.1.38'
+
+      - name: Install backend dependencies (frozen)
+        working-directory: apps/backend
+        run: bun install --frozen-lockfile
+
+      - name: Audit backend dependencies
+        working-directory: apps/backend
+        # bun audit exits non-zero when high/critical findings exist.
+        # Output includes package name, severity, and advisory URL.
+        run: bun audit --level high
+
+  # ── Web (Yarn) ───────────────────────────────────────────────────────────────
+  audit-web:
+    name: Audit — Web (Yarn)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20.18.0'
+          cache: yarn
+          cache-dependency-path: apps/web/yarn.lock
+
+      - name: Install web dependencies (frozen)
+        working-directory: apps/web
+        run: yarn install --frozen-lockfile
+
+      - name: Audit web dependencies
+        working-directory: apps/web
+        # --level high: fail on high and critical; moderate findings are logged
+        # but do not block the PR (they must be triaged within 30 days per
+        # DEPLOYMENT.md §7.10.4).
+        run: yarn audit --level high
+        continue-on-error: false
+
+  # ── Contracts (Cargo) ────────────────────────────────────────────────────────
+  audit-contracts:
+    name: Audit — Contracts (Cargo)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.82.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.82.0'
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Audit contract dependencies
+        working-directory: apps/contracts
+        # --config .cargo/audit.toml: per-advisory suppressions require an
+        # issue link and 90-day expiry (see docs/security-exceptions.md).
+        run: cargo audit --config .cargo/audit.toml
+
+  # ── Expiry check for suppressed advisories ───────────────────────────────────
+  # Fails the job when any entry in the exception files has passed its expiry
+  # date, so stale suppressions do not silently persist.
+  audit-exceptions-expiry:
+    name: Audit — Exception Expiry Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20.18.0'
+
+      - name: Check advisory suppression expiry dates
+        run: node scripts/check-audit-expiry.mjs
+
+  # ── Summary ───────────────────────────────────────────────────────────────────
+  # Collects the results of all audit jobs and writes a consolidated summary.
+  audit-summary:
+    name: Audit — Summary
+    runs-on: ubuntu-latest
+    needs: [audit-backend, audit-web, audit-contracts, audit-exceptions-expiry]
+    if: always()
+    steps:
+      - name: Write audit summary
+        run: |
+          {
+            echo "## Dependency Audit Results"
+            echo ""
+            echo "| Workspace | Result |"
+            echo "|-----------|--------|"
+            echo "| Backend (Bun) | ${{ needs.audit-backend.result }} |"
+            echo "| Web (Yarn) | ${{ needs.audit-web.result }} |"
+            echo "| Contracts (Cargo) | ${{ needs.audit-contracts.result }} |"
+            echo "| Exception expiry | ${{ needs.audit-exceptions-expiry.result }} |"
+            echo ""
+            echo "See \`docs/security-exceptions.md\` for the exception process and \`DEPLOYMENT.md §7.10\` for the full update strategy."
+          } >> "$GITHUB_STEP_SUMMARY"

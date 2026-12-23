@@ -202,8 +202,17 @@ rentars/
 ```bash
 git clone https://github.com/Rentars/Rentars.git
 cd Rentars
+
+# Root workspace + apps/web (Yarn Classic)
 yarn install
+
+# Backend workspace (Bun)
+cd apps/backend && bun install && cd ../..
 ```
+
+> **Package manager rules:** root and `apps/web` → Yarn; `apps/backend` → Bun;
+> `apps/contracts` → Cargo. Never use `npm install` in any workspace.
+> See [`docs/PACKAGE_MANAGERS.md`](docs/PACKAGE_MANAGERS.md) for the full strategy.
 
 ### 2. Configure environment
 
@@ -311,7 +320,9 @@ yarn workspace rentars-web exec playwright test e2e/visual-regression.spec.ts --
 
 ```bash
 # Build all Soroban contracts (requires Rust + wasm32-unknown-unknown)
-yarn workspace rentars-contracts build
+cd apps/contracts
+cargo build --target wasm32-unknown-unknown --release --workspace
+cargo test --workspace
 ```
 
 ---
@@ -341,8 +352,12 @@ All endpoints are prefixed with `/api/v1`. The full OpenAPI spec is at
 | Workflow | Trigger | Jobs |
 |---|---|---|
 | `ci.yml` | Push / PR to `main`, `develop` | Lint · type-check · backend unit · backend E2E · RLS · contracts · frontend unit · frontend E2E · docs link check · restore drill |
-| `security-scan.yml` | Push to `main` + nightly | Gitleaks · yarn/bun/cargo audit · Trivy container scan |
+| `contracts.yml` | Push / PR touching `apps/contracts/**` | fmt · clippy · tests · WASM build · artifact verification · resource budgets · compilation-failure gate |
+| `security-scan.yml` | Push to `main` + nightly | Gitleaks · yarn/bun/cargo audit · Trivy container scan · advisory expiry check |
+| `dependency-audit.yml` | PR / push touching any manifest or lockfile + nightly | bun audit · yarn audit · cargo audit · exception expiry check |
 | `infra-plan.yml` | PR touching `infra/` | Terraform plan · Docker image scan |
+| `restore-drill.yml` | Weekly Monday 03:30 UTC + manual | Encrypted backup → restore → schema/RLS/row-count/write-probe assertions |
+| `recovery-drill.yml` | First Sunday monthly + manual | Multi-phase staging recovery: DB restore · cache rebuild · sync resume · booking lookup · reconciliation |
 | `smoke-tests.yml` | Manual / post-deploy | Playwright smoke on target environment |
 
 ---

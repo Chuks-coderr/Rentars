@@ -37,8 +37,11 @@
 \i migrations/00021_add_flag_reason_to_reviews.sql
 \i migrations/00021_add_rls_wishlists_notifications.sql
 \i migrations/00021_create_funnel_events.sql
+\i migrations/00021_email_delivery_tracking.sql
 \i migrations/00022_add_featured_until_to_properties.sql
+\i migrations/00022_block_list_and_abuse.sql
 \i migrations/00023_create_host_follows_table.sql
+\i migrations/00023_notification_monitoring.sql
 \i migrations/00024_add_slug_to_properties.sql
 \i migrations/00025_search_analytics_aggregation_indexes.sql
 \i migrations/00026_booking_conflict_exclusion.sql
@@ -48,7 +51,9 @@
 \i migrations/00028_booking_lifecycle_disputed_complete.sql
 \i migrations/00028_create_audit_and_payments.sql
 \i migrations/00028_create_booking_status_history.sql
+\i migrations/00029_add_display_currency_to_bookings.sql
 \i migrations/00029_create_reports_table.sql
+\i migrations/00030_add_support_cases.sql
 \i migrations/00030_create_audit_logs_table.sql
 \i migrations/00031_create_messages_table.sql
 \i migrations/00032_add_cancellation_refund_fields.sql
@@ -107,5 +112,8 @@
 \i migrations/00072_property_slug_immutability.sql
 \i migrations/00073_reserving_status_exclusion.sql
 \i migrations/00074_booking_pricing_snapshot.sql
-\i migrations/007_create_reconciliation_cases.sql
+\i migrations/00075_atomic_booking_status_transitions.sql
+\i migrations/00075_booking_modification_atomic.sql
 \i migrations/00075_schema_version_tracking.sql
+\i migrations/007_create_reconciliation_cases.sql
+\i migrations/00100_create_exec_explain_rpc.sql
