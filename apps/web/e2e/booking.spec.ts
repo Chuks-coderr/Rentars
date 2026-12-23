@@ -13,8 +13,8 @@ test.beforeEach(async ({ page }) => {
 
 test.describe('Booking flow', () => {
   test('full booking flow with mocked wallet', async ({ page }) => {
-    // Navigate to a property detail page
-    await page.goto('/properties/test-property-id');
+    // Canonical property-detail route is /property/[id] (see src/app/property/).
+    await page.goto('/property/test-property-id');
 
     // Select dates
     const checkIn = page.getByLabel(/check.?in/i).or(page.getByPlaceholder(/check.?in/i)).first();

@@ -3,6 +3,10 @@
 This document records the current status of every core platform capability.
 It is the authoritative answer to "is feature X ready for production?"
 
+Each section below names a **section owner** — the role responsible for keeping
+that section's rows current. Row-level `Owner` columns override the section
+owner when a specific subsystem has a dedicated maintainer.
+
 ---
 
 ## Status labels
@@ -24,6 +28,8 @@ Do not equate source code with production validation.
 
 ## Identity and authentication
 
+**Section owner:** Backend — Auth. Update these rows whenever auth tests, CI jobs, or token logic change.
+
 | Capability | Status | Evidence | Owner | Notes |
 |---|---|---|---|---|
 | Email + password registration | ✅ Code complete | `bun run test:unit` — `auth.service.test.ts` | — | — |
@@ -41,6 +47,8 @@ Do not equate source code with production validation.
 
 ## Listings
 
+**Section owner:** Backend — Search/Listings. Update these rows whenever search SQL, indexes, or migrations change; rerun the query-plan benchmark after material schema changes.
+
 | Capability | Status | Evidence | Owner | Notes |
 |---|---|---|---|---|
 | Property CRUD | ✅ Code complete | `property.service.test.ts` | — | — |
@@ -53,10 +61,14 @@ Do not equate source code with production validation.
 | Search autocomplete | ✅ Code complete | `searchSort.test.ts` | — | — |
 | Search analytics | ✅ Code complete | `searchMetrics.test.ts` | — | — |
 | Dynamic pricing | ✅ Code complete | `pricing.service.test.ts` | — | — |
+| Search query-plan benchmark (SQL/EXPLAIN) | ✅ Code complete | `apps/backend/tests/db/run-search-plan-benchmark.sh` + scheduled `search-plan-validation` workflow | — | Asserts index use + no Seq Scan on seeded 20k-row dataset; rerun after schema/index changes |
+| Search benchmark timing guards (JS) | ✅ Code complete | `bun run test:search-benchmark` (`tests/search-benchmark.test.ts`) | — | Skips plan assertions when `exec_explain` RPC (migration 00100) is absent |
 
 ---
 
 ## Booking
+
+**Section owner:** Backend — Booking. Update these rows when booking lifecycle SQL, atomic functions, or journey tests change.
 
 | Capability | Status | Evidence | Owner | Notes |
 |---|---|---|---|---|
@@ -76,6 +88,8 @@ Do not equate source code with production validation.
 
 ## Payments and escrow
 
+**Section owner:** Backend — Payments. Testnet/sandbox evidence must be a dated run; mainnet rows stay blocked until audit + deployment + recovery validation.
+
 | Capability | Status | Evidence | Owner | Notes |
 |---|---|---|---|---|
 | USDC escrow creation (TrustlessWork) | ✅ Code complete | `booking.service.test.ts` escrow flow | — | Integration tested against TrustlessWork sandbox |
@@ -90,6 +104,8 @@ Do not equate source code with production validation.
 
 ## Smart contracts
 
+**Section owner:** Contracts (Rust/Soroban). `cargo test` passing is code-complete evidence only; testnet rows need a dated deployment record.
+
 | Capability | Status | Evidence | Owner | Notes |
 |---|---|---|---|---|
 | Property listing contract (Rust/Soroban) | ✅ Code complete | `cargo test` — contracts CI job | — | WASM artifact uploaded per CI run |
@@ -103,6 +119,8 @@ Do not equate source code with production validation.
 
 ## Notifications
 
+**Section owner:** Backend — Notifications. SMTP/push credentials are production prerequisites, not code-complete evidence.
+
 | Capability | Status | Evidence | Owner | Notes |
 |---|---|---|---|---|
 | In-app notifications | ✅ Code complete | `notification.service.test.ts` | — | — |
@@ -115,6 +133,8 @@ Do not equate source code with production validation.
 
 ## Reviews
 
+**Section owner:** Backend — Reviews.
+
 | Capability | Status | Evidence | Owner | Notes |
 |---|---|---|---|---|
 | Review submission | ✅ Code complete | `review.service.test.ts` | — | — |
@@ -125,6 +145,8 @@ Do not equate source code with production validation.
 ---
 
 ## Operational controls
+
+**Section owner:** SRE. Runbook links: `apps/backend/RUNBOOKS.md`, `docs/RECOVERY_RUNBOOK.md`. Evidence must name the CI job or drill report, not just the test file.
 
 | Capability | Status | Evidence | Owner | Notes |
 |---|---|---|---|---|
@@ -142,6 +164,8 @@ Do not equate source code with production validation.
 
 ## Frontend / UX
 
+**Section owner:** Frontend. Playwright project names are canonical: `chromium`, `mobile-chrome`, `mobile-safari`, `firefox`, `webkit`, `responsive-*` (see `apps/web/playwright.config.ts`).
+
 | Capability | Status | Evidence | Owner | Notes |
 |---|---|---|---|---|
 | Property search UI with filters | ✅ Code complete | Playwright `search.spec.ts` | — | — |
@@ -152,15 +176,17 @@ Do not equate source code with production validation.
 | Tenant dashboard | ✅ Code complete | Vitest component tests | — | — |
 | Dark / light theme | ✅ Code complete | Playwright visual regression | — | Baselines not yet committed (`.gitkeep` only) |
 | i18n (en, es, fr, pt) | ⚠️ Partial | Vitest i18n tests | — | Scaffolding complete; translation strings not fully populated |
-| Accessibility — automated axe | ✅ Code complete | `accessibility-audit` CI job (axe/Playwright) | — | Covers home, search, property, auth, booking, dashboard, dark mode |
-| Accessibility — keyboard tests | ✅ Code complete | `keyboard-accessibility.test.tsx` | — | Covers SearchAutocomplete, FilterSidebar, PropertyCard |
-| Accessibility — manual sign-off | 🚫 Not production-ready | `src/tests/a11y-manual-matrix.ts` | — | 0 / 36 checks signed off; required before launch |
+| Accessibility — automated axe | ✅ Code complete | CI job `accessibility-audit` (`.github/workflows/ci.yml`) — local: `yarn e2e:accessibility` in `apps/web` | — | Covers home, search, property detail, auth, booking, dashboard-redirect, validation-error and dark-mode states; scoped exceptions documented in `e2e/accessibility.spec.ts` |
+| Accessibility — keyboard tests | ✅ Code complete | Keyboard interaction tests in `apps/web/e2e/accessibility.spec.ts` (home focus order, login submit reachability/activation) | — | Validates interaction behaviour beyond static axe rules; component-level keyboard suites tracked in `apps/web/KEYBOARD_ACCESSIBILITY.md` |
+| Accessibility — manual sign-off | 🚫 Not production-ready | `docs/A11Y_MANUAL_MATRIX.md` (36 checks) | — | 0 / 36 signed off; required before launch — automated audits do not prove usability |
 | Offline support (service worker) | ✅ Code complete | — | — | Not independently tested in CI |
 | Responsive design | ✅ Code complete | Playwright `mobile-chrome` project | — | — |
 
 ---
 
 ## Security posture
+
+**Section owner:** Security. Evidence must reference `.github/workflows/security-scan.yml` job output or the specific unit test.
 
 | Capability | Status | Evidence | Owner | Notes |
 |---|---|---|---|---|
@@ -186,10 +212,11 @@ Do not equate source code with production validation.
 3. This file is reviewed as part of release preparation — see `LAUNCH_READINESS.md`
    Section 1 (Functional) which references this matrix for F2–F9.
 
-4. Owner: the team member who last updated the row is responsible for keeping it current.
-   Assign ownership during release prep.
+4. Owner: each section names a **section owner** above its table; that owner is
+   responsible for keeping the section's rows current. Row-level Owner overrides
+   apply where set. Assign owners during release prep if a section is unowned.
 
 ---
 
-*Last updated: 2026-11-21*
-*Reviewed by: (not yet assigned — assign during release prep)*
+*Last updated: 2026-12-19*
+*Reviewed by: not yet assigned — assign per-section owners during release prep*
