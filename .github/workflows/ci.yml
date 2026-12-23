@@ -8,6 +8,9 @@ on:
 
 jobs:
   # ─── Job 0a: Runtime version check (#735) ───────────────────────────────────
+  # Verifies that Node, Bun, and Yarn meet the minimum versions pinned in
+  # .nvmrc, .tool-versions, and package.json engines fields.
+  # Also checks that all workspace lockfiles are present (see docs/PACKAGE_MANAGERS.md).
   runtime-check:
     name: Runtime Version Check
     runs-on: ubuntu-latest
@@ -37,6 +40,9 @@ jobs:
       - name: Install web dependencies (frozen lockfile)
         working-directory: apps/web
         run: yarn install --frozen-lockfile
+
+      - name: Check workspace package manager availability
+        run: node scripts/check-workspaces.mjs
 
   # ─── Job 0b: Changelog & release validation (#734) ──────────────────────────
   release-validation:
@@ -183,7 +189,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: '1.1.38'
 
       - name: Install backend dependencies
         working-directory: apps/backend
@@ -432,6 +438,10 @@ jobs:
   # ─── Job 5: Soroban contract builds and tests ───────────────────────────────
   # Compiles all Rust/Soroban contracts in release mode, runs unit tests, and
   # uploads WASM artifacts. Every pull request must pass this job.
+  # Full contract CI (fmt + lint + tests + budgets + negative-test) is handled
+  # by .github/workflows/contracts.yml which runs on every contracts/** change.
+  # This job is a lighter gate that ensures the contracts still build cleanly
+  # as part of the monorepo-wide CI run.
   contracts:
     name: Contracts — Build & Test
     runs-on: ubuntu-latest
@@ -452,25 +462,26 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             apps/contracts/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('apps/contracts/**/Cargo.toml') }}
+          # Include Cargo.lock in the cache key for reproducibility.
+          key: ${{ runner.os }}-cargo-1.82.0-${{ hashFiles('apps/contracts/Cargo.lock', 'apps/contracts/**/Cargo.toml') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-1.82.0-
 
       - name: Check formatting
         working-directory: apps/contracts
-        run: cargo fmt --all --check
+        run: cargo fmt --all -- --check
 
       - name: Clippy
         working-directory: apps/contracts
-        run: cargo clippy --all --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run contract unit tests
         working-directory: apps/contracts
-        run: cargo test --all
+        run: cargo test --workspace
 
       - name: Build WASM artifacts (release)
         working-directory: apps/contracts
-        run: cargo build --target wasm32-unknown-unknown --release --all
+        run: cargo build --target wasm32-unknown-unknown --release --workspace
 
       - name: Verify artifacts and record hashes
         working-directory: apps/contracts
@@ -481,36 +492,40 @@ jobs:
             echo "## Contract Build Summary"
             echo ""
             echo "Commit: \`${{ github.sha }}\`"
+            echo "Toolchain: Rust 1.82.0"
             echo "Compiler target: \`wasm32-unknown-unknown\`"
             echo ""
-            echo "| Contract | SHA-256 |"
-            echo "|----------|---------|"
+            echo "| Artifact | Size (bytes) | SHA-256 |"
+            echo "|----------|-------------|---------|"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          missing=()
-          for wasm_file in "$WASM_DIR"/*.wasm; do
-            if [[ -f "$wasm_file" ]]; then
-              name=$(basename "$wasm_file")
-              hash=$(sha256sum "$wasm_file" | awk '{print $1}')
-              echo "| \`${name}\` | \`${hash}\` |" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          done
-
-          # Verify that each workspace member produced a WASM artifact.
-          # Cargo converts hyphens in package names to underscores in artifact filenames.
-          # Package names: booking, property-listing, rentars-rental-contract, rentars-review-contract
+          # Cargo converts hyphens in crate names to underscores in filenames:
+          #   booking              → booking.wasm
+          #   property-listing     → property_listing.wasm
+          #   rentars-rental-contract → rentars_rental_contract.wasm
+          #   rentars-review-contract → rentars_review_contract.wasm
           expected=(booking property_listing rentars_rental_contract rentars_review_contract)
+          missing=()
           for name in "${expected[@]}"; do
             artifact="$WASM_DIR/${name}.wasm"
             if [[ ! -f "$artifact" ]]; then
               missing+=("$artifact")
+              continue
             fi
+            if [[ ! -s "$artifact" ]]; then
+              echo "::error::WASM artifact is empty: $artifact"
+              missing+=("$artifact")
+              continue
+            fi
+            size=$(stat -c%s "$artifact")
+            hash=$(sha256sum "$artifact" | awk '{print $1}')
+            echo "| \`${name}.wasm\` | ${size} | \`${hash}\` |" >> "$GITHUB_STEP_SUMMARY"
           done
 
           if [[ ${#missing[@]} -gt 0 ]]; then
             {
               echo ""
-              echo "### Missing artifacts"
+              echo "### Missing or empty artifacts"
               for f in "${missing[@]}"; do
                 echo "- \`$f\`"
               done
@@ -519,22 +534,22 @@ jobs:
             exit 1
           fi
 
-      - name: Generate build manifest (#879)
+      - name: Generate build manifest
         working-directory: apps/contracts
         run: |
           chmod +x scripts/generate-wasm-manifest.sh
           scripts/generate-wasm-manifest.sh \
             target/wasm32-unknown-unknown/release \
-            target/wasm32-unknown-unknown/release/manifest.json \
+            target/wasm32-unknown-unknown/release/wasm-manifest.json \
             "${{ github.sha }}"
 
       - name: Upload WASM artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: wasm-contracts
+          name: wasm-contracts-${{ github.sha }}
           path: |
             apps/contracts/target/wasm32-unknown-unknown/release/*.wasm
-            apps/contracts/target/wasm32-unknown-unknown/release/manifest.json
+            apps/contracts/target/wasm32-unknown-unknown/release/wasm-manifest.json
           if-no-files-found: error
           retention-days: 14
 
@@ -766,6 +781,10 @@ jobs:
   # row-count and write-probe assertions. A truncated copy of the same backup must
   # be rejected. The scheduled workflow in restore-drill.yml runs the same script
   # against nonproduction infrastructure.
+  #
+  # RPO/RTO targets enforced here (see docs/BACKUP_RESTORE_TARGETS.md):
+  #   RPO: 24 h  — DRILL_RPO_SECONDS=86400 (fixture is freshly created each run)
+  #   RTO: 30 min — DRILL_RTO_SECONDS=1800 (restore + validation must complete)
   restore-drill:
     name: Backup Restore Drill
     runs-on: ubuntu-latest
@@ -795,6 +814,11 @@ jobs:
       VERIFY_DB_PASSWORD: postgres
       DRILL_REPORT_DIR: restore-drill-reports
       DRILL_BACKUP_OUT: restore-drill-backups
+      # RPO: 24 h. The fixture is created fresh each run so the backup age is
+      # always within window; this gate ensures the script enforces the check.
+      DRILL_RPO_SECONDS: "86400"
+      # RTO: 30 min.  Restore + all validation checks must complete within this.
+      DRILL_RTO_SECONDS: "1800"
 
     steps:
       - uses: actions/checkout@v4

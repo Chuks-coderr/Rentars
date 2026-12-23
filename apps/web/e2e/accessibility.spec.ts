@@ -80,15 +80,41 @@ test.describe('Accessibility — Home page', () => {
   test('page has exactly one h1', async ({ page }) => {
     await page.goto('/');
     const h1s = await page.locator('h1').count();
-    expect(h1s).toBeGreaterThanOrEqual(1);
+    expect(h1s).toBe(1);
   });
 
-  test('keyboard: tab reaches the primary CTA', async ({ page }) => {
+  test('keyboard: tab reaches an interactive element with visible focus', async ({ page }) => {
     await page.goto('/');
-    await page.keyboard.press('Tab');
-    // At least one focusable element should receive focus without error
-    const focused = await page.evaluate(() => document.activeElement?.tagName);
-    expect(focused).toBeTruthy();
+    await page.waitForLoadState('networkidle');
+
+    // Tab forward until focus lands on a genuinely interactive element.
+    const SELECTOR = 'a[href], button:not([disabled]), input, select, textarea, [role="button"], [tabindex]:not([tabindex="-1"])';
+    let focused: string | null = null;
+    for (let i = 0; i < 15; i++) {
+      await page.keyboard.press('Tab');
+      focused = await page.evaluate(
+        (sel) => {
+          const el = document.activeElement;
+          if (!el || el === document.body) return null;
+          return el.matches(sel) ? `${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}` : null;
+        },
+        SELECTOR,
+      );
+      if (focused) break;
+    }
+    // Fails when the page swallows focus (e.g. skip link or nav removed,
+    // or the first focusables are hidden with display:none).
+    expect(focused, 'Tab never focused an interactive element on the home page').not.toBeNull();
+
+    // Focus must be visible to sighted keyboard users: the focused element
+    // must not suppress its outline entirely.
+    const outlineOk = await page.evaluate(() => {
+      const el = document.activeElement as HTMLElement | null;
+      if (!el) return false;
+      const style = window.getComputedStyle(el);
+      return style.outlineStyle !== 'none' || style.boxShadow !== 'none' || Number(style.borderWidth) > 0;
+    });
+    expect(outlineOk, 'Focused element has no visible focus indicator').toBe(true);
   });
 });
 
@@ -206,20 +232,40 @@ test.describe('Accessibility — Auth pages', () => {
     }
   });
 
-  test('login: keyboard navigation reaches submit button', async ({ page }) => {
+  test('login: keyboard navigation reaches and activates the submit button', async ({ page }) => {
     await page.goto('/login');
-    // Tab through the form; we should be able to reach the submit button without a mouse
-    for (let i = 0; i < 10; i++) {
+    await page.waitForLoadState('networkidle');
+
+    // Tab through the form; the submit button must be reachable with the
+    // keyboard alone (no mouse), which fails if focus order or tabindex is
+    // broken by markup changes.
+    const submitBtn = page.getByRole('button', { name: /login|sign in/i }).first();
+    await expect(submitBtn).toBeVisible();
+
+    let reachedSubmit = false;
+    for (let i = 0; i < 15; i++) {
       await page.keyboard.press('Tab');
-      const focused = await page.evaluate(() => {
+      const isSubmit = await page.evaluate(() => {
         const el = document.activeElement as HTMLElement | null;
-        return { tag: el?.tagName, type: (el as HTMLInputElement | null)?.type, text: el?.textContent?.trim() };
+        if (!el) return false;
+        return el.tagName === 'BUTTON' && /login|sign in/i.test(el.textContent ?? '');
       });
-      if (focused.tag === 'BUTTON' || focused.text?.match(/login|sign in/i)) {
+      if (isSubmit) {
+        reachedSubmit = true;
         break;
       }
     }
-    // No assertion needed — the test fails if Tab throws or causes JS errors
+    expect(reachedSubmit, 'Submit button not reachable via Tab within 15 presses').toBe(true);
+
+    // Enter on the focused submit button must actually activate the form:
+    // either client-side validation surfaces errors, or navigation starts.
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(500);
+    const feedback = await page.evaluate(() => {
+      const errors = document.querySelectorAll('[role="alert"], .error-message, [aria-live]');
+      return errors.length > 0 || document.activeElement !== document.body;
+    });
+    expect(feedback, 'Enter on submit produced no validation or focus feedback').toBe(true);
   });
 });
 

@@ -1,0 +1,134 @@
+version: 2
+
+# Dependabot update schedule — see docs/PACKAGE_MANAGERS.md and DEPLOYMENT.md §7.10
+# for the full dependency update strategy, severity-response SLAs, and exception process.
+#
+# Update cadence:
+#   Weekly (Monday) — patch/minor grouped PRs for backend, web, Rust crates, and GitHub Actions
+#   Major/runtime-sensitive packages — excluded from groups and raised as individual PRs
+#
+# Packages excluded from auto-grouping (require manual review per DEPLOYMENT.md §7.10.5):
+#   - next, react, react-dom          — framework major: Next.js / React
+#   - bun (runtime)                   — backend runtime version
+#   - @stellar/stellar-sdk            — wallet / blockchain SDK
+#   - @stellar/freighter-api          — wallet SDK
+#   - @supabase/supabase-js           — database client
+#   - soroban-sdk (Rust)              — Soroban contract SDK
+
+updates:
+
+  # ── apps/backend (Bun) ──────────────────────────────────────────────────────
+  - package-ecosystem: npm
+    directory: /apps/backend
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: UTC
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "chore(deps)"
+    labels:
+      - dependencies
+      - backend
+    groups:
+      backend-patch-minor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+        # Exclude runtime-sensitive packages from the group
+        exclude-patterns:
+          - "@stellar/stellar-sdk"
+          - "@stellar/freighter-api"
+          - "@supabase/supabase-js"
+    ignore:
+      # Major version bumps for runtime-sensitive packages — review individually
+      - dependency-name: "@stellar/stellar-sdk"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@stellar/freighter-api"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@supabase/supabase-js"
+        update-types: ["version-update:semver-major"]
+
+  # ── apps/web (Yarn) ─────────────────────────────────────────────────────────
+  - package-ecosystem: npm
+    directory: /apps/web
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: UTC
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "chore(deps)"
+    labels:
+      - dependencies
+      - frontend
+    groups:
+      web-patch-minor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+        exclude-patterns:
+          - "next"
+          - "react"
+          - "react-dom"
+          - "@stellar/stellar-sdk"
+          - "@stellar/freighter-api"
+          - "@supabase/supabase-js"
+    ignore:
+      # Major version bumps — must be reviewed individually (see DEPLOYMENT.md §7.10.5)
+      - dependency-name: "next"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "react"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "react-dom"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@stellar/stellar-sdk"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@stellar/freighter-api"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@supabase/supabase-js"
+        update-types: ["version-update:semver-major"]
+
+  # ── apps/contracts (Cargo) ───────────────────────────────────────────────────
+  - package-ecosystem: cargo
+    directory: /apps/contracts
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(deps)"
+    labels:
+      - dependencies
+      - contracts
+    groups:
+      contracts-patch-minor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+        exclude-patterns:
+          - "soroban-sdk"
+    ignore:
+      # soroban-sdk major/minor bumps change contract ABI — review individually
+      - dependency-name: "soroban-sdk"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  # ── GitHub Actions ───────────────────────────────────────────────────────────
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: UTC
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "chore(ci)"
+    labels:
+      - dependencies
+      - ci
+    groups:
+      github-actions-all:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]

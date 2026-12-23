@@ -52,6 +52,7 @@ import {
   type BookingActor,
 } from './bookingAuthorization.service.js';
 import { auditLogger } from './auditLogger.service.js';
+import { isUserSuspended as isAccountSuspended } from './userModeration.service.js';
 
 // ─── Guest-count validation ───────────────────────────────────────────────────
 
@@ -401,20 +402,6 @@ export interface DisputeEvidence {
   created_at: string;
 }
 
-/**
- * Result of resolving a dispute. The decision and the financial settlement are
- * reported separately: `settlement_state` is only 'completed' once the
- * refund/release path has verified the money actually moved (#1175).
- */
-export interface DisputeResolutionResult {
-  booking: Booking | null;
-  decision_recorded: boolean;
-  decision: DisputeDecisionRecord | null;
-  settlement_status: DisputeSettlementStatus;
-  settlement_state: 'none' | 'pending' | 'completed' | 'failed';
-  dispute_status: string;
-}
-
 /** Roles permitted to read dispute evidence and resolve disputes. */
 const DISPUTE_ADMIN_ROLES = ['admin', 'moderator'] as const;
 
@@ -538,18 +525,12 @@ const SUSPENDED_BOOKING_REVIEW_REASON =
 const ACTIVE_BOOKING_STATUSES = ['Pending', 'Confirmed', 'Disputed'] as const;
 
 /**
- * Returns true when the given user is currently suspended. A missing profile or
- * a lookup failure is treated as "not suspended" so a transient DB error cannot
- * silently block every booking; the authorization layer remains authoritative.
+ * Returns true when the given user is currently suspended. Reads the same
+ * account state as login (users.status / suspended_at). It fails closed: if the
+ * state cannot be read, booking is refused rather than allowed.
  */
 async function isUserSuspended(userId: string): Promise<boolean> {
-  const { data, error } = await supabase
-    .from('profiles')
-    .select('account_status')
-    .eq('id', userId)
-    .maybeSingle();
-  if (error) return false;
-  return (data as { account_status?: string } | null)?.account_status === 'suspended';
+  return isAccountSuspended(userId);
 }
 
 /**
@@ -2335,29 +2316,16 @@ export class BookingService {
     );
     if (!transitionResult.success) return transitionResult;
 
-    // Materialise the dispute aggregate row so assignment, decisions and the
-    // timeline read model always have a durable anchor (#1175).
-    await supabase
-      .from('disputes')
-      .upsert(
-        { booking_id: bookingId, status: 'raised', opened_at: new Date().toISOString() },
-        { onConflict: 'booking_id' },
-      );
-
+    // Record the opening of the dispute on its auditable timeline (#1175). The
+    // booking state is the source of truth, so a timeline failure is logged
+    // by recordDisputeStatusTransition and does not fail the dispute.
     await this.recordDisputeStatusTransition(bookingId, {
       fromStatus: booking.status ?? 'Confirmed',
-      status: 'raised',
+      status: 'Disputed',
       actorId: userId,
-      actorRole: 'tenant',
+      actorRole: booking.tenant_id === userId ? 'tenant' : 'host',
       reason: reason ?? null,
     });
-
-    // Both parties learn the dispute is open; content is participant-safe.
-    await notifyDisputeParticipants(
-      [booking.tenant_id].filter(Boolean) as string[],
-      'opened',
-      { bookingId, disputeId: bookingId, status: 'raised' },
-    ).catch(() => {});
 
     if (booking.tenant_id) {
       createNotification(booking.tenant_id, 'booking_disputed', { booking_id: bookingId }).catch(

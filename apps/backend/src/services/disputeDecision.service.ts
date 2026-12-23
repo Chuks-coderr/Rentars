@@ -1,556 +1,284 @@
 /**
- * Dispute decision administration (Issue #1175).
+ * Dispute decision recording (#1175).
  *
- * Owns everything an administrator does to a dispute *around* the money:
- *   - reviewer assignment policy (`assignDisputeReviewer`)
- *   - the explicit, auditable decision record (`recordDisputeDecision`)
- *   - reopen and settlement-retry policies for failed settlement
- *   - the admin-facing decision + status timeline read model
+ * A dispute has two separate facts that must never be conflated:
  *
- * Financial settlement stays in the payment/refund services
- * (`refund.service.completeDisputeSettlement`, escrow release/verification in
- * `booking.service`). This module never marks money as moved; it records the
- * decision and the settlement state those services report back.
+ *   1. The DECISION: which administrator reviewed the case, what they decided,
+ *      their reasoning, and which evidence they relied on. Recording a decision
+ *      does not move any money.
+ *   2. The SETTLEMENT: the external refund or release that actually changes
+ *      funds. A settlement is only marked `settled` once the payment layer has
+ *      verified it. Until then the settlement stays `pending` (or `failed`).
  *
- * Privacy contract: evidence rows and reviewer reasoning are admin-only. The
- * party-facing summary is produced here in a redacted form and is the only
- * dispute content ever forwarded to participants outside the participant
- * timeline read model in `booking.service`.
+ * Policy rules live in pure functions so they can be tested without a database.
+ * Persistence goes through the `dispute_decisions` and `dispute_status_history`
+ * tables. Evidence content is never copied into decision rows; only opaque
+ * references are stored.
  */
 
 import { supabase } from '@/config/supabase.js';
-import { auditLogger } from './auditLogger.service.js';
-import { BookingService } from './booking.service.js';
-import type { BookingActor } from './bookingAuthorization.service.js';
-import type {
-  DisputeDecision,
-  DisputeDecisionRecord,
-  DisputeSettlementStatus,
-  DisputeStatusTransition,
-  DisputeEvidence,
-} from './booking.service.js';
-import type { ServiceResponse } from './index.js';
+import { auditLogger } from '@/services/auditLogger.service.js';
 
-// ─── Errors ───────────────────────────────────────────────────────────────────
+export const DISPUTE_DECISIONS = ['refund_tenant', 'release_to_host'] as const;
+export type DisputeDecision = (typeof DISPUTE_DECISIONS)[number];
+
+export const DISPUTE_SETTLEMENT_STATUSES = [
+  'pending',
+  'in_progress',
+  'settled',
+  'failed',
+  'not_applicable',
+] as const;
+export type DisputeSettlementStatus = (typeof DISPUTE_SETTLEMENT_STATUSES)[number];
+
+/** Roles allowed to record a dispute decision or read dispute evidence. */
+const DISPUTE_REVIEWER_ROLES: readonly string[] = ['admin', 'moderator'];
 
 export type DisputeDecisionErrorCode =
-  | 'DISPUTE_FORBIDDEN'
-  | 'DISPUTE_NOT_FOUND'
-  | 'DISPUTE_CONFLICTING_REVIEWER'
-  | 'DISPUTE_REVIEWER_MISMATCH'
-  | 'DISPUTE_NO_DECISION'
-  | 'DISPUTE_ALREADY_DECIDED'
-  | 'DISPUTE_NOT_REOPENABLE'
-  | 'DISPUTE_VALIDATION';
+  | 'FORBIDDEN'
+  | 'INVALID_DECISION'
+  | 'UNSUPPORTED_OUTCOME'
+  | 'CONFLICTING_REVIEWER'
+  | 'NOT_FOUND'
+  | 'DB_ERROR';
 
-const ERROR_STATUS: Record<DisputeDecisionErrorCode, number> = {
-  DISPUTE_FORBIDDEN: 403,
-  DISPUTE_NOT_FOUND: 404,
-  DISPUTE_CONFLICTING_REVIEWER: 409,
-  DISPUTE_REVIEWER_MISMATCH: 409,
-  DISPUTE_NO_DECISION: 409,
-  DISPUTE_ALREADY_DECIDED: 409,
-  DISPUTE_NOT_REOPENABLE: 409,
-  DISPUTE_VALIDATION: 422,
-};
-
-/** Typed failure surfaced to controllers as HTTP status + stable code. */
 export class DisputeDecisionError extends Error {
   readonly code: DisputeDecisionErrorCode;
   readonly statusCode: number;
-  readonly detail?: unknown;
 
-  constructor(code: DisputeDecisionErrorCode, message: string, detail?: unknown) {
+  constructor(code: DisputeDecisionErrorCode, statusCode: number, message: string) {
     super(message);
     this.name = 'DisputeDecisionError';
     this.code = code;
-    this.statusCode = ERROR_STATUS[code];
-    this.detail = detail;
+    this.statusCode = statusCode;
   }
 }
 
-function fail(
-  code: DisputeDecisionErrorCode,
-  message: string,
-  detail?: unknown,
-): { success: false; error: DisputeDecisionError } {
-  return { success: false, error: new DisputeDecisionError(code, message, detail) };
+export interface DisputeReviewer {
+  id: string;
+  role?: string | null;
 }
 
-// ─── Pure policy (shared, unit-tested in disputePolicy.ts) ────────────────────
-
-// The pure dispute policies (role gate, outcome mapping, reviewer conflict,
-// settlement-state mapping, party summary, reopen policy, participant payload
-// redaction) live in disputePolicy.ts so they can be tested without Supabase.
-// They are re-exported here for controller/test convenience.
-export {
-  canAdministerDisputes,
-  DISPUTE_OUTCOMES,
-  DISPUTE_PAYMENT_CONSEQUENCES,
-  mapDisputeOutcome,
-  isReviewerAllowed,
-  mapSettlementState,
-  buildPartyDisputeSummary,
-  isDisputeReopenable,
-  stripDisputeInternalFields,
-} from './disputePolicy.js';
-export type {
-  DisputeOutcome,
-  DisputePaymentConsequence,
-  DisputeSettlementState,
-} from './disputePolicy.js';
-import {
-  buildPartyDisputeSummary,
-  canAdministerDisputes,
-  isDisputeReopenable,
-  isReviewerAllowed,
-  mapDisputeOutcome,
-  mapSettlementState,
-} from './disputePolicy.js';
-import type {
-  DisputeOutcome,
-  DisputePaymentConsequence,
-} from './disputePolicy.js';
-
-// ─── Assignment policy ────────────────────────────────────────────────────────
-
-export interface DisputeAdminRow {
+export interface DisputeDecisionRecord {
+  id?: string;
   booking_id: string;
-  status: string | null;
-  assigned_reviewer_id: string | null;
-  opened_at: string | null;
-  under_review_at: string | null;
-  decided_at: string | null;
-  resolved_at: string | null;
+  reviewer_id: string;
+  reviewer_role: string | null;
+  decision: DisputeDecision;
+  reasoning: string | null;
+  evidence_refs: string[];
+  settlement_status: DisputeSettlementStatus;
+  settlement_reference?: string | null;
+  settlement_error?: string | null;
+  settled_at?: string | null;
+  updated_at?: string;
 }
 
-async function loadDisputeRow(
-  bookingId: string,
-): Promise<DisputeAdminRow | null> {
-  const { data, error } = await supabase
-    .from('disputes')
-    .select(
-      'booking_id, status, assigned_reviewer_id, opened_at, under_review_at, decided_at, resolved_at',
-    )
-    .eq('booking_id', bookingId)
-    .maybeSingle();
-
-  if (error) throw new DisputeDecisionError('DISPUTE_NOT_FOUND', error.message);
-  return (data as DisputeAdminRow | null) ?? null;
+/** Only administrators and moderators may decide a dispute. */
+export function canDecideDispute(role?: string | null): boolean {
+  return !!role && DISPUTE_REVIEWER_ROLES.includes(role);
 }
 
 /**
- * Assign (or reassign while still undecided) the administrator responsible
- * for investigating a dispute. Only admins/moderators may assign; an
- * already-recorded decision locks the reviewer.
+ * Maps the admin-facing outcome onto a decision. `split` is not a supported
+ * decision: a partial settlement needs its own financial flow and must not be
+ * approximated by a whole-amount refund or release.
  */
-export async function assignDisputeReviewer(
-  bookingId: string,
-  actor: BookingActor,
-  reviewerId: string,
-): Promise<ServiceResponse<DisputeAdminRow>> {
-  if (!bookingId || !reviewerId) {
-    return fail('DISPUTE_VALIDATION', 'bookingId and reviewerId are required');
+export function outcomeToDecision(outcome: string): DisputeDecision {
+  if (outcome === 'refund_tenant' || outcome === 'release_to_host') {
+    return outcome;
   }
-  if (!canAdministerDisputes(actor.role)) {
-    await auditLogger.log({
-      actorId: actor.id,
-      action: 'dispute.assign_reviewer',
-      resourceType: 'dispute',
-      resourceId: bookingId,
-      success: false,
-      error: 'insufficient role',
-      meta: { actor_role: actor.role ?? null },
-    });
-    return fail('DISPUTE_FORBIDDEN', 'Only admins or moderators may assign dispute reviewers');
+  if (outcome === 'split') {
+    throw new DisputeDecisionError(
+      'UNSUPPORTED_OUTCOME',
+      422,
+      'Split outcomes are not supported; record refund_tenant or release_to_host',
+    );
   }
-
-  const existing = await loadDisputeRow(bookingId).catch(() => null);
-  if (!existing) {
-    return fail('DISPUTE_NOT_FOUND', 'No dispute exists for this booking');
-  }
-
-  const { data: decision } = await supabase
-    .from('dispute_decisions')
-    .select('reviewer_id')
-    .eq('booking_id', bookingId)
-    .maybeSingle();
-  if (decision && (decision as { reviewer_id: string }).reviewer_id) {
-    return fail('DISPUTE_ALREADY_DECIDED', 'A decision is already recorded for this dispute');
-  }
-
-  const now = new Date().toISOString();
-  const { data, error } = await supabase
-    .from('disputes')
-    .update({
-      assigned_reviewer_id: reviewerId,
-      status: existing.status === 'raised' ? 'under_review' : existing.status,
-      under_review_at: existing.under_review_at ?? now,
-    })
-    .eq('booking_id', bookingId)
-    .select('booking_id, status, assigned_reviewer_id, opened_at, under_review_at, decided_at, resolved_at')
-    .single();
-
-  if (error || !data) {
-    return fail('DISPUTE_NOT_FOUND', error?.message ?? 'Failed to assign reviewer');
-  }
-
-  await new BookingService().recordDisputeStatusTransition(bookingId, {
-    fromStatus: existing.status ?? 'raised',
-    status: 'under_review',
-    actorId: actor.id,
-    actorRole: actor.role ?? null,
-    reason: `Reviewer assigned (${reviewerId})`,
-  });
-
-  await auditLogger.log({
-    actorId: actor.id,
-    action: 'dispute.assign_reviewer',
-    resourceType: 'dispute',
-    resourceId: bookingId,
-    success: true,
-    meta: { reviewer_id: reviewerId, actor_role: actor.role ?? null },
-  });
-
-  return { success: true, data: data as DisputeAdminRow };
+  throw new DisputeDecisionError('INVALID_DECISION', 422, 'Unknown dispute outcome');
 }
 
-// ─── Decision recording ───────────────────────────────────────────────────────
-
-export interface RecordDisputeDecisionInput {
-  bookingId: string;
-  actor: BookingActor;
-  outcome: DisputeOutcome | string;
-  reasoning?: string;
-  evidenceRefs?: ReadonlyArray<string>;
-  paymentConsequence?: DisputePaymentConsequence | string;
+/** Booking status that the decision moves the booking into. */
+export function decisionToBookingStatus(decision: DisputeDecision): 'Completed' | 'Cancelled' {
+  return decision === 'release_to_host' ? 'Completed' : 'Cancelled';
 }
 
 /**
- * Record the explicit decision for a dispute: reviewer identity, decision,
- * reasoning, evidence references and intended payment consequence. Money is
- * NOT moved here — settlement state starts `pending` and only the verified
- * settlement path may set it to `settled` or `failed`.
+ * A decision already recorded by a different reviewer must not be overwritten
+ * silently. The same reviewer may revise their own decision.
  */
+export function hasConflictingReviewer(
+  existing: { reviewer_id: string } | null | undefined,
+  actorId: string,
+): boolean {
+  return !!existing && existing.reviewer_id !== actorId;
+}
+
+/**
+ * A freshly recorded decision never implies financial settlement. Settlement
+ * starts `pending` and is only advanced by `applySettlementResult`.
+ */
+export function initialSettlementStatus(): DisputeSettlementStatus {
+  return 'pending';
+}
+
+/**
+ * Applies the verified result of the external refund/release. Only a verified
+ * success yields `settled`; any failure is recorded as `failed` with its error
+ * so the party-facing summary can say the payment is under review.
+ */
+export function applySettlementResult(
+  result: { ok: true; reference?: string } | { ok: false; error: string },
+  now: string,
+): Pick<DisputeDecisionRecord, 'settlement_status' | 'settlement_reference' | 'settlement_error' | 'settled_at'> {
+  if (result.ok) {
+    return {
+      settlement_status: 'settled',
+      settlement_reference: result.reference ?? null,
+      settlement_error: null,
+      settled_at: now,
+    };
+  }
+  return {
+    settlement_status: 'failed',
+    settlement_reference: null,
+    settlement_error: result.error,
+    settled_at: null,
+  };
+}
+
+/**
+ * Party-facing outcome text. It names the outcome and the verified payment
+ * state only, never the reviewer, reasoning, or evidence references.
+ */
+export function buildPartyOutcomeSummary(
+  decision: DisputeDecision,
+  settlement: DisputeSettlementStatus,
+): string {
+  const outcome =
+    decision === 'refund_tenant'
+      ? 'The dispute was resolved in favor of the tenant.'
+      : 'The dispute was resolved in favor of the host.';
+
+  switch (settlement) {
+    case 'settled':
+      return `${outcome} The related payment has been settled.`;
+    case 'failed':
+      return `${outcome} The related payment could not be completed and is under review.`;
+    case 'not_applicable':
+      return outcome;
+    default:
+      return `${outcome} The related payment is still being processed.`;
+  }
+}
+
+/** Records a decision for a booking. Settlement starts as `pending`. */
 export async function recordDisputeDecision(
-  input: RecordDisputeDecisionInput,
-): Promise<ServiceResponse<DisputeDecisionRecord>> {
-  const { bookingId, actor } = input;
-
-  if (!bookingId) return fail('DISPUTE_VALIDATION', 'bookingId is required');
-  if (!canAdministerDisputes(actor.role)) {
-    await auditLogger.log({
-      actorId: actor.id,
-      action: 'dispute.decision_recorded',
-      resourceType: 'dispute',
-      resourceId: bookingId,
-      success: false,
-      error: 'insufficient role',
-      meta: { actor_role: actor.role ?? null },
-    });
-    return fail('DISPUTE_FORBIDDEN', 'Only admins or moderators may record dispute decisions');
+  bookingId: string,
+  reviewer: DisputeReviewer,
+  input: { decision: DisputeDecision; reasoning?: string | null; evidenceRefs?: string[] },
+): Promise<DisputeDecisionRecord> {
+  if (!canDecideDispute(reviewer.role)) {
+    await auditDecision(bookingId, reviewer, false, 'FORBIDDEN', {});
+    throw new DisputeDecisionError('FORBIDDEN', 403, 'Only admins or moderators may decide a dispute');
   }
 
-  if (!input.reasoning || input.reasoning.trim().length < 10) {
-    return fail('DISPUTE_VALIDATION', 'A decision reasoning of at least 10 characters is required');
-  }
-
-  const disputeRow = await loadDisputeRow(bookingId).catch(() => null);
-  if (!disputeRow) {
-    return fail('DISPUTE_NOT_FOUND', 'No dispute exists for this booking');
-  }
-
-  const { data: existingDecision } = await supabase
+  const { data: existing, error: loadError } = await supabase
     .from('dispute_decisions')
-    .select('reviewer_id')
+    .select('id, reviewer_id')
     .eq('booking_id', bookingId)
     .maybeSingle();
-
-  const recordedReviewer = existingDecision
-    ? ((existingDecision as { reviewer_id: string | null }).reviewer_id ?? null)
-    : null;
-
-  if (!isReviewerAllowed(recordedReviewer, disputeRow.assigned_reviewer_id, actor.id)) {
-    await auditLogger.log({
-      actorId: actor.id,
-      action: 'dispute.decision_recorded',
-      resourceType: 'dispute',
-      resourceId: bookingId,
-      success: false,
-      error: recordedReviewer && recordedReviewer !== actor.id
-        ? 'conflicting reviewer'
-        : 'reviewer mismatch',
-      meta: { actor_role: actor.role ?? null },
-    });
-    return recordedReviewer && recordedReviewer !== actor.id
-      ? fail(
-          'DISPUTE_CONFLICTING_REVIEWER',
-          'A decision for this dispute was already recorded by another reviewer',
-        )
-      : fail(
-          'DISPUTE_REVIEWER_MISMATCH',
-          'Only the administrator assigned to this dispute may record its decision',
-        );
+  if (loadError) {
+    throw new DisputeDecisionError('DB_ERROR', 500, loadError.message);
   }
 
-  const decision = mapDisputeOutcome(input.outcome);
-  const paymentConsequence =
-    input.paymentConsequence ??
-    (decision === 'refund_tenant' ? 'refund' : 'release');
-
-  const result = await new BookingService().recordDisputeDecision(bookingId, actor, {
-    decision,
-    reasoning: input.reasoning,
-    evidenceRefs: input.evidenceRefs ? [...input.evidenceRefs] : undefined,
-    paymentConsequence,
-  });
-
-  if (!result.success) {
-    return { success: false, error: result.error };
-  }
-
-  // Reflect the decision on the dispute aggregate + its append-only timeline.
-  const now = new Date().toISOString();
-  await supabase
-    .from('disputes')
-    .update({ status: 'decision_recorded', decided_at: now })
-    .eq('booking_id', bookingId);
-
-  await supabase
-    .from('bookings')
-    .update({ dispute_status: 'decision_recorded' })
-    .eq('id', bookingId);
-
-  return result;
-}
-
-// ─── Reopen policy ─────────────────────────────────────────────────────────────
-
-/**
- * Reopen a dispute whose settlement has not been verified (failed or still
- * pending). The recorded decision is preserved for audit; the dispute returns
- * to the raised state so a corrected decision can be issued after settlement
- * is fixed. Fully settled disputes are not reopenable.
- */
-export async function reopenDispute(
-  bookingId: string,
-  actor: BookingActor,
-  reason: string,
-): Promise<ServiceResponse<{ reopened: true }>> {
-  if (!bookingId) return fail('DISPUTE_VALIDATION', 'bookingId is required');
-  if (!canAdministerDisputes(actor.role)) {
-    return fail('DISPUTE_FORBIDDEN', 'Only admins or moderators may reopen disputes');
-  }
-  if (!reason || reason.trim().length < 10) {
-    return fail('DISPUTE_VALIDATION', 'A reopen reason of at least 10 characters is required');
-  }
-
-  const disputeRow = await loadDisputeRow(bookingId).catch(() => null);
-  if (!disputeRow) return fail('DISPUTE_NOT_FOUND', 'No dispute exists for this booking');
-
-  const decision = await getDisputeDecision(bookingId);
-  const decisionRecord = decision.success ? decision.data : null;
-
-  if (!isDisputeReopenable(decisionRecord?.settlement_status, !!decisionRecord)) {
-    return fail(
-      'DISPUTE_NOT_REOPENABLE',
-      'A dispute whose settlement has been verified cannot be reopened',
+  if (hasConflictingReviewer(existing as { reviewer_id: string } | null, reviewer.id)) {
+    await auditDecision(bookingId, reviewer, false, 'CONFLICTING_REVIEWER', {});
+    throw new DisputeDecisionError(
+      'CONFLICTING_REVIEWER',
+      409,
+      'A decision for this dispute was already recorded by another reviewer',
     );
   }
 
-  await supabase
-    .from('disputes')
-    .update({ status: 'raised', resolved_at: null })
-    .eq('booking_id', bookingId);
+  const row = {
+    booking_id: bookingId,
+    reviewer_id: reviewer.id,
+    reviewer_role: reviewer.role ?? null,
+    decision: input.decision,
+    reasoning: input.reasoning ?? null,
+    evidence_refs: input.evidenceRefs ?? [],
+    settlement_status: initialSettlementStatus(),
+    updated_at: new Date().toISOString(),
+  };
 
-  await supabase
-    .from('bookings')
-    .update({ dispute_status: 'raised' })
-    .eq('id', bookingId);
+  const { data, error } = await supabase
+    .from('dispute_decisions')
+    .upsert(row, { onConflict: 'booking_id' })
+    .select()
+    .single();
+  if (error) {
+    throw new DisputeDecisionError('DB_ERROR', 500, error.message);
+  }
 
-  await new BookingService().recordDisputeStatusTransition(bookingId, {
-    fromStatus: disputeRow.status ?? 'decision_recorded',
-    status: 'dispute_reopened',
-    actorId: actor.id,
-    actorRole: actor.role ?? null,
-    reason,
+  await auditDecision(bookingId, reviewer, true, undefined, {
+    decision: input.decision,
+    evidence_count: row.evidence_refs.length,
   });
-
-  await auditLogger.log({
-    actorId: actor.id,
-    action: 'dispute.reopened',
-    resourceType: 'dispute',
-    resourceId: bookingId,
-    success: true,
-    meta: { reason, actor_role: actor.role ?? null },
-  });
-
-  return { success: true, data: { reopened: true } };
+  return data as DisputeDecisionRecord;
 }
 
-// ─── Read models ──────────────────────────────────────────────────────────────
-
-/** Fetch the recorded decision row for a dispute, if any. */
-export async function getDisputeDecision(
-  bookingId: string,
-): Promise<ServiceResponse<DisputeDecisionRecord | null>> {
-  if (!bookingId) return fail('DISPUTE_VALIDATION', 'bookingId is required');
-
+/** Reads the decision for a booking, or null when none has been recorded. */
+export async function getDisputeDecision(bookingId: string): Promise<DisputeDecisionRecord | null> {
   const { data, error } = await supabase
     .from('dispute_decisions')
     .select('*')
     .eq('booking_id', bookingId)
     .maybeSingle();
-
-  if (error) return { success: false, error: error.message };
-  return { success: true, data: (data as DisputeDecisionRecord | null) ?? null };
-}
-
-export interface DisputeAdminTimeline {
-  booking_id: string;
-  dispute_status: string | null;
-  assigned_reviewer_id: string | null;
-  opened_at: string | null;
-  under_review_at: string | null;
-  decided_at: string | null;
-  resolved_at: string | null;
-  decision: DisputeDecisionRecord | null;
-  transitions: DisputeStatusTransition[];
-  evidence_count: number;
-  settlement_state: DisputeSettlementState;
-  party_summary: string;
-}
-
-/**
- * Admin-facing dispute dossier: assignment, decision (reviewer, reasoning,
- * evidence refs, payment consequence), full status timeline, and the verified
- * settlement state. Only dispute administrators may call this — participants
- * get the redacted timeline from `booking.service.getDisputeTimelineForActor`.
- */
-export async function getDisputeAdminTimeline(
-  bookingId: string,
-  actor: BookingActor,
-): Promise<ServiceResponse<DisputeAdminTimeline>> {
-  if (!bookingId) return fail('DISPUTE_VALIDATION', 'bookingId is required');
-  if (!canAdministerDisputes(actor.role)) {
-    await auditLogger.log({
-      actorId: actor.id,
-      action: 'dispute.timeline.read',
-      resourceType: 'dispute',
-      resourceId: bookingId,
-      success: false,
-      error: 'insufficient role',
-      meta: { actor_role: actor.role ?? null },
-    });
-    return fail('DISPUTE_FORBIDDEN', 'Only dispute administrators may read the full dispute timeline');
+  if (error) {
+    throw new DisputeDecisionError('DB_ERROR', 500, error.message);
   }
-
-  const disputeRow = await loadDisputeRow(bookingId).catch(() => null);
-  if (!disputeRow) return fail('DISPUTE_NOT_FOUND', 'No dispute exists for this booking');
-
-  const [decisionResult, transitionsResult, evidenceResult] = await Promise.all([
-    supabase.from('dispute_decisions').select('*').eq('booking_id', bookingId).maybeSingle(),
-    supabase
-      .from('dispute_status_history')
-      .select('*')
-      .eq('booking_id', bookingId)
-      .order('created_at', { ascending: true }),
-    supabase
-      .from('dispute_evidence')
-      .select('id', { count: 'exact', head: true })
-      .eq('booking_id', bookingId),
-  ]);
-
-  if (decisionResult.error) return { success: false, error: decisionResult.error.message };
-  if (transitionsResult.error) return { success: false, error: transitionsResult.error.message };
-  if (evidenceResult.error) return { success: false, error: evidenceResult.error.message };
-
-  const decisionRecord = (decisionResult.data as DisputeDecisionRecord | null) ?? null;
-  const settlementState = mapSettlementState(decisionRecord?.settlement_status);
-
-  return {
-    success: true,
-    data: {
-      booking_id: bookingId,
-      dispute_status: disputeRow.status,
-      assigned_reviewer_id: disputeRow.assigned_reviewer_id,
-      opened_at: disputeRow.opened_at,
-      under_review_at: disputeRow.under_review_at,
-      decided_at: disputeRow.decided_at,
-      resolved_at: disputeRow.resolved_at,
-      decision: decisionRecord,
-      transitions: (transitionsResult.data ?? []) as DisputeStatusTransition[],
-      evidence_count: evidenceResult.count ?? 0,
-      settlement_state: settlementState,
-      party_summary: buildPartyDisputeSummary(decisionRecord?.decision, settlementState),
-    },
-  };
+  return (data as DisputeDecisionRecord | null) ?? null;
 }
 
 /**
- * Admin dispute list row: booking facts joined with the decision and
- * settlement state so the admin console can always distinguish "decision
- * recorded" from "settlement verified".
+ * Stores the verified result of the refund/release. Called only by the payment
+ * layer after it has confirmed the money movement (or its failure).
  */
-export interface DisputeAdminListItem {
-  id: string;
-  property_id: string | null;
-  user_id: string | null;
-  status: string | null;
-  dispute_status: string | null;
-  check_in: string | null;
-  check_out: string | null;
-  total_price: number | null;
-  created_at: string | null;
-  assigned_reviewer_id: string | null;
-  decision_recorded: boolean;
-  decision_recorded_at: string | null;
-  decision_outcome: DisputeDecision | null;
-  payment_consequence: string | null;
-  reviewer_id: string | null;
-  settlement_state: DisputeSettlementState;
-  settlement_completed_at: string | null;
-  settlement_failed_reason: string | null;
+export async function recordSettlementResult(
+  bookingId: string,
+  result: { ok: true; reference?: string } | { ok: false; error: string },
+): Promise<DisputeDecisionRecord> {
+  const patch = applySettlementResult(result, new Date().toISOString());
+  const { data, error } = await supabase
+    .from('dispute_decisions')
+    .update({ ...patch, updated_at: new Date().toISOString() })
+    .eq('booking_id', bookingId)
+    .select()
+    .maybeSingle();
+  if (error) {
+    throw new DisputeDecisionError('DB_ERROR', 500, error.message);
+  }
+  if (!data) {
+    throw new DisputeDecisionError('NOT_FOUND', 404, 'No dispute decision recorded for this booking');
+  }
+  return data as DisputeDecisionRecord;
 }
 
-/** Compose one admin list row from a booking + its decision/dispute rows. */
-export function buildDisputeAdminListItem(
-  booking: {
-    id: string;
-    property_id?: string | null;
-    user_id?: string | null;
-    status?: string | null;
-    dispute_status?: string | null;
-    check_in?: string | null;
-    check_out?: string | null;
-    total_price?: number | null;
-    created_at?: string | null;
-  },
-  dispute: DisputeAdminRow | null,
-  decision: DisputeDecisionRecord | null,
-): DisputeAdminListItem {
-  const settlementState = mapSettlementState(decision?.settlement_status);
-  return {
-    id: booking.id,
-    property_id: booking.property_id ?? null,
-    user_id: booking.user_id ?? null,
-    status: booking.status ?? null,
-    dispute_status: booking.dispute_status ?? dispute?.status ?? 'raised',
-    check_in: booking.check_in ?? null,
-    check_out: booking.check_out ?? null,
-    total_price: booking.total_price ?? null,
-    created_at: booking.created_at ?? null,
-    assigned_reviewer_id: dispute?.assigned_reviewer_id ?? null,
-    decision_recorded: !!decision,
-    decision_recorded_at: decision?.created_at ?? null,
-    decision_outcome: decision?.decision ?? null,
-    payment_consequence: decision?.payment_consequence ?? null,
-    reviewer_id: decision?.reviewer_id ?? null,
-    settlement_state: settlementState,
-    settlement_completed_at: decision?.settled_at ?? null,
-    settlement_failed_reason: decision?.settlement_error ?? null,
-  };
+async function auditDecision(
+  bookingId: string,
+  reviewer: DisputeReviewer,
+  success: boolean,
+  error: string | undefined,
+  meta: Record<string, unknown>,
+): Promise<void> {
+  await auditLogger.log({
+    actorId: reviewer.id,
+    action: 'dispute.decision_recorded',
+    resourceType: 'booking',
+    resourceId: bookingId,
+    success,
+    error,
+    meta: { actor_role: reviewer.role ?? null, ...meta },
+  });
 }
-
-/** Type re-exports for controllers/tests. */
-export type { DisputeEvidence, DisputeStatusTransition };

@@ -6,6 +6,8 @@ import {
   getUserReviews,
   getUserAverageRating,
   respondToReview,
+  editReviewResponse,
+  deleteReviewResponse,
   reportReview,
   reportReviewStructured,
   startModerationHandler,
@@ -46,8 +48,11 @@ import {
 import { validatePagination } from '../validators/pagination.validator.js';
 import {
   reviewCreateRateLimit,
+  reviewCreateTargetRateLimit,
   reviewFlagRateLimit,
+  reviewFlagTargetRateLimit,
   reviewResponseRateLimit,
+  reviewResponseTargetRateLimit,
 } from '../middleware/rateLimit.middleware.js';
 
 const router = Router();
@@ -59,6 +64,7 @@ router.post(
   '/',
   authenticate,
   reviewCreateRateLimit,
+  reviewCreateTargetRateLimit,
   validateBody(createReviewSchema),
   createReview,
 );
@@ -98,6 +104,8 @@ router.post(
   '/:id/response',
   authenticate,
   requireRole('host', 'admin'),
+  reviewResponseRateLimit,
+  reviewResponseTargetRateLimit,
   validateBody(hostResponseSchema),
   respondToReview,
 );
@@ -107,8 +115,9 @@ router.patch(
   '/:id/response',
   authenticate,
   requireRole('host', 'admin'),
+  reviewResponseTargetRateLimit,
   validateBody(hostResponseEditSchema),
-  respondToReview,
+  editReviewResponse,
 );
 
 // DELETE /api/v1/reviews/:id/response — host removes their own response
@@ -116,7 +125,7 @@ router.delete(
   '/:id/response',
   authenticate,
   requireRole('host', 'admin'),
-  respondToReview,
+  deleteReviewResponse,
 );
 
 // GET /api/v1/reviews/:id/response/history — full edit history (admin/moderator)
@@ -143,6 +152,7 @@ router.post(
   '/:id/flag',
   authenticate,
   reviewFlagRateLimit,
+  reviewFlagTargetRateLimit,
   validateBody(flagReviewSchema),
   reportReview,
 );
@@ -152,6 +162,7 @@ router.post(
   '/:id/report',
   authenticate,
   reviewFlagRateLimit,
+  reviewFlagTargetRateLimit,
   validateBody(reportReviewSchema),
   reportReviewStructured,
 );

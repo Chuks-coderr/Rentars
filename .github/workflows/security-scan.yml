@@ -204,3 +204,22 @@ jobs:
           exit-code: '1'
           ignore-unfixed: true
           trivyignores: '.trivyignore'
+
+  # ─── Advisory suppression expiry check ───────────────────────────────────────
+  # Fails if any entry in .trivyignore, apps/contracts/.cargo/audit.toml, or
+  # docs/security-exceptions.md has passed its expiry date. Expired suppressions
+  # are not silently ignored — they must be remediated or re-justified.
+  # See docs/security-exceptions.md for the exception process.
+  advisory-expiry:
+    name: Advisory Suppression Expiry Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20.18.0'
+
+      - name: Check advisory suppression expiry dates
+        run: node scripts/check-audit-expiry.mjs

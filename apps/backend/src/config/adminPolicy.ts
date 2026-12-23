@@ -46,9 +46,9 @@ export interface AdminActionPolicy {
  * service mutations so that no route relies on a broad "is admin" check.
  *
  * Least-privilege capability summary:
- * - support:    read-only account support (view users, activate/unsuspend).
- * - moderator:  content moderation (suspend properties, resolve disputes,
- *               activate users) — no financial or account-destructive ops.
+ * - support:    read-only account and listing lookup — no mutations.
+ * - moderator:  content moderation (suspend/activate properties, bulk review,
+ *               resolve disputes) — no financial or account-restriction ops.
  * - finance:    refunds and reconciliation — no user/property moderation.
  * - admin:      full set, including high-risk destructive operations.
  */
@@ -72,7 +72,8 @@ export const ADMIN_ACTION_POLICIES: AdminActionPolicy[] = [
     method: 'POST',
     path: '/api/v1/admin/users/:id/activate',
     scope: 'admin:users:activate',
-    allowedRoles: ['admin', 'moderator', 'support'],
+    // Restoration mirrors suspension authority (admin only) — #1173.
+    allowedRoles: ['admin'],
     owner: 'trust-and-safety',
     risk: 'medium',
     requiresReason: true,
@@ -268,9 +269,9 @@ export const ADMIN_ACTION_POLICIES: AdminActionPolicy[] = [
     rollback: 'Read-only — no rollback needed',
   },
   {
-    endpoint: 'GET /api/v1/admin/analytics',
+    endpoint: 'GET /api/v1/admin/analytics/search/top-queries',
     method: 'GET',
-    path: '/api/v1/admin/analytics',
+    path: '/api/v1/admin/analytics/search/top-queries',
     scope: 'admin:analytics:read',
     allowedRoles: ['admin', 'moderator'],
     owner: 'analytics',

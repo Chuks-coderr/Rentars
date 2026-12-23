@@ -46,7 +46,7 @@ export type AdminScope =
   | 'admin:disputes:read'
   | 'admin:disputes:evidence'  // access dispute evidence attachments (#980)
   | 'admin:disputes:resolve'   // HIGH-RISK: financial settlement
-  // Audit logs
+  // Audit logs (admin only — audit records are sensitive, #1172)
   | 'admin:audit:read'
   // Rate limits
   | 'admin:ratelimits:read'
@@ -118,7 +118,6 @@ export const ROLE_SCOPES: Record<AdminRole, AdminScope[]> = {
     'admin:disputes:read',
     'admin:disputes:evidence',
     'admin:disputes:resolve',
-    'admin:audit:read',
     'admin:notifications:read',
     'admin:abuse:read',
     'admin:moderation:messages:evidence',
@@ -129,7 +128,6 @@ export const ROLE_SCOPES: Record<AdminRole, AdminScope[]> = {
     'admin:bookings:read',
     'admin:disputes:read',
     'admin:ratelimits:read',
-    'admin:audit:read',
     'admin:abuse:read',
     'admin:reconciliation:read',  // read-only view for support investigation (#772)
   ],
@@ -139,7 +137,6 @@ export const ROLE_SCOPES: Record<AdminRole, AdminScope[]> = {
     'admin:refunds:approve',
     'admin:reconciliation:read',
     'admin:reconciliation:write', // retry / escalate / resolve (#772)
-    'admin:audit:read',
   ],
 };
 
