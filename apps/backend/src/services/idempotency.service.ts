@@ -155,12 +155,37 @@ export function redactForStorage(value: unknown): unknown {
   return value;
 }
 
+/**
+ * Maximum length of a stored correlation identifier.  Identifiers longer than
+ * this are truncated so a user-supplied value can never bloat the store or be
+ * used to smuggle payload data into the correlation columns.
+ */
+const MAX_CORRELATION_ID_LENGTH = 128;
+
+/**
+ * Sanitise a single correlation identifier before it is persisted.
+ *
+ * Correlation ids are non-secret identifiers, but they may originate from a
+ * user-supplied header (`X-Correlation-Id`), so we defensively strip control
+ * characters, collapse whitespace and cap the length.  Empty strings become
+ * `null`.
+ */
+export function sanitiseCorrelationId(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  const str = String(value)
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim();
+  if (!str) return null;
+  return str.slice(0, MAX_CORRELATION_ID_LENGTH);
+}
+
 /** Normalise a correlation context, coercing missing values to `null`. */
 function normaliseCorrelation(ctx?: CorrelationContext): Required<CorrelationContext> {
   return {
-    correlation_id: ctx?.correlation_id ?? null,
-    booking_id: ctx?.booking_id ?? null,
-    operation_id: ctx?.operation_id ?? null,
+    correlation_id: sanitiseCorrelationId(ctx?.correlation_id),
+    booking_id: sanitiseCorrelationId(ctx?.booking_id),
+    operation_id: sanitiseCorrelationId(ctx?.operation_id),
   };
 }
 
@@ -192,7 +217,22 @@ export async function lookup(
     return { success: false, error: `Idempotency lookup failed: ${error.message}` };
   }
 
-  return { success: true, data: data as IdempotencyRecord | null };
+  if (!data) {
+    return { success: true, data: null };
+  }
+
+  // Ensure the correlation identifiers are always present on the returned
+  // record so callers can restore the originating operation context.
+  const row = data as IdempotencyRecord;
+  return {
+    success: true,
+    data: {
+      ...row,
+      correlation_id: row.correlation_id ?? null,
+      booking_id: row.booking_id ?? null,
+      operation_id: row.operation_id ?? null,
+    },
+  };
 }
 
 /**
@@ -251,7 +291,19 @@ export async function lockKey(
     return { success: false, error: `Idempotency lock failed: ${fetchError?.message ?? 'record not found'}` };
   }
 
-  return { success: true, data: { claimed: false, existing: existing as IdempotencyRecord } };
+  const existingRow = existing as IdempotencyRecord;
+  return {
+    success: true,
+    data: {
+      claimed: false,
+      existing: {
+        ...existingRow,
+        correlation_id: existingRow.correlation_id ?? null,
+        booking_id: existingRow.booking_id ?? null,
+        operation_id: existingRow.operation_id ?? null,
+      },
+    },
+  };
 }
 
 /**
@@ -517,7 +569,7 @@ export async function failDeferredOperation(
     .update({
       status: 'pending',
       attempts,
-      last_error: errorMessage,
+      last_error: sanitiseCorrelationId(errorMessage) ?? 'unknown error',
       updated_at: now,
     })
     .eq('operation_id', operationId)
@@ -635,9 +687,43 @@ export async function getCorrelation(
   return {
     success: true,
     data: {
-      correlation_id: row.correlation_id ?? null,
-      booking_id: row.booking_id ?? null,
-      operation_id: row.operation_id ?? null,
+      correlation_id: sanitiseCorrelationId(row.correlation_id),
+      booking_id: sanitiseCorrelationId(row.booking_id),
+      operation_id: sanitiseCorrelationId(row.operation_id),
+    },
+  };
+}
+
+/**
+ * Restore the correlation context for a deferred operation.
+ *
+ * Recovery workers call this after a restart to reattach the originating
+ * request, booking and operation identifiers without touching the original
+ * request (and therefore without touching auth headers or payment payloads).
+ */
+export async function getDeferredOperationCorrelation(
+  operationId: string,
+): Promise<ServiceResponse<CorrelationContext>> {
+  const { data, error } = await supabase
+    .from('deferred_operations')
+    .select('correlation_id, booking_id, operation_id')
+    .eq('operation_id', operationId)
+    .maybeSingle();
+
+  if (error) {
+    return { success: false, error: `Deferred operation correlation lookup failed: ${error.message}` };
+  }
+  if (!data) {
+    return { success: false, error: 'Deferred operation not found' };
+  }
+
+  const row = data as Pick<DeferredOperation, 'correlation_id' | 'booking_id' | 'operation_id'>;
+  return {
+    success: true,
+    data: {
+      correlation_id: sanitiseCorrelationId(row.correlation_id),
+      booking_id: sanitiseCorrelationId(row.booking_id),
+      operation_id: sanitiseCorrelationId(row.operation_id),
     },
   };
 }

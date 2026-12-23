@@ -34,6 +34,7 @@ import {
   reconciliationFailureClassTotal,
   reconciliationRetriesTotal,
 } from '@/metrics/index.js';
+import { runWithCorrelationContext } from '@/utils/correlationContext.js';
 
 /**
  * Bounded metric vocabulary for the sync/reconciliation workflow.
@@ -109,6 +110,9 @@ export interface ProviderEvent {
   signature?: string | null;
   payload?: Record<string, unknown>;
   occurred_at?: string | null;
+  /** Non-secret correlation identifiers persisted with the event record. */
+  correlation_id?: string | null;
+  operation_id?: string | null;
 }
 
 export interface ProviderEventIngestResult {
@@ -153,6 +157,8 @@ async function claimProviderEvent(event: ProviderEvent): Promise<boolean> {
     occurred_at: event.occurred_at ?? new Date().toISOString(),
     status: 'received',
     network: STELLAR_NETWORK,
+    correlation_id: event.correlation_id ?? null,
+    operation_id: event.operation_id ?? null,
   });
   if (error) {
     if (error.code === '23505') return false; // duplicate provider_event_id
@@ -190,6 +196,8 @@ async function enqueueOperatorReview(
     status: 'open',
     network: STELLAR_NETWORK,
     created_at: new Date().toISOString(),
+    correlation_id: event.correlation_id ?? null,
+    operation_id: event.operation_id ?? null,
   });
   if (error) throw new Error(`Failed to enqueue operator review: ${error.message}`);
   recordDiscrepancy(discrepancy);
@@ -356,7 +364,15 @@ export async function runReconciliationWorker(
 
     for (let i = startIndex; i < events.length; i++) {
       const event = events[i];
-      const result = await ingestProviderEvent(event);
+      // Restore the correlation context persisted on the provider event record
+      // (if any) so retries and restarts keep the same identifiers.
+      const ctx = restoreCorrelationContext({
+        correlation_id: event.correlation_id,
+        operation_id: event.operation_id,
+        booking_id: event.booking_id ?? event.provider_event_id,
+        escrow_hash: event.tx_hash ?? null,
+      });
+      const result = await withCorrelationContext(ctx, () => ingestProviderEvent(event));
       if (!result.success) {
         // Stop at the first hard failure so the checkpoint is not advanced
         // past an unprocessed event.
@@ -364,11 +380,20 @@ export async function runReconciliationWorker(
       }
       if (result.data?.status === 'deferred') {
         deferred++;
+        logWithCorrelation(ctx, 'warn', 'Provider event deferred for retry', {
+          provider_event_id: event.provider_event_id,
+          discrepancy: result.data.discrepancy,
+        });
         // Do not advance the checkpoint past a deferred event so it is retried.
         continue;
       }
       if (result.data?.status === 'queued_for_review') queued++;
       processed++;
+      logWithCorrelation(ctx, 'info', 'Provider event processed', {
+        provider_event_id: event.provider_event_id,
+        status: result.data?.status,
+        discrepancy: result.data?.discrepancy,
+      });
       await saveReconciliationCheckpoint(event.provider_event_id);
     }
 
@@ -795,6 +820,36 @@ export function restoreCorrelationContext(record: {
 }
 
 /**
+ * Keys that must never be written to logs or persisted correlation records.
+ * Matched case-insensitively against the top-level key name.
+ */
+const REDACTED_KEY_PATTERN =
+  /(authorization|auth|token|secret|password|passwd|credential|api[-_]?key|private[-_]?key|wallet|mnemonic|seed|signature|payment[-_]?payload|card|cvv|iban|account[-_]?number)/i;
+
+/**
+ * Redact user-supplied / sensitive values before they are logged. Only
+ * non-secret identifiers (correlation_id, booking_id, operation_id, attempt,
+ * category, etc.) are expected in `extra`; anything that looks like a
+ * credential or a full payment payload is replaced with a placeholder.
+ */
+function redactLogValue(value: unknown, depth = 0): unknown {
+  if (value == null) return value;
+  if (typeof value === 'string') {
+    // Never log bearer tokens or long opaque secrets embedded in strings.
+    if (/^(bearer|basic)\s+/i.test(value)) return '[REDACTED]';
+    return value.length > 512 ? `${value.slice(0, 512)}…[TRUNCATED]` : value;
+  }
+  if (typeof value !== 'object') return value;
+  if (depth > 4) return '[TRUNCATED]';
+  if (Array.isArray(value)) return value.map((v) => redactLogValue(v, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+    out[key] = REDACTED_KEY_PATTERN.test(key) ? '[REDACTED]' : redactLogValue(val, depth + 1);
+  }
+  return out;
+}
+
+/**
  * Emit a structured, correlation-tagged log line. Never include auth headers,
  * wallet secrets, or full payment payloads — only non-secret identifiers.
  */
@@ -810,11 +865,27 @@ function logWithCorrelation(
     correlation_id: ctx.correlation_id,
     booking_id: ctx.booking_id,
     operation_id: ctx.operation_id,
-    ...extra,
+    ...(redactLogValue(extra) as Record<string, unknown>),
   });
   if (level === 'error') console.error(line);
   else if (level === 'warn') console.warn(line);
   else console.log(line);
+}
+
+/**
+ * Run `fn` inside the restored correlation logging context so any downstream
+ * service (provider clients, notification outbox, etc.) that reads the active
+ * context emits the same correlation_id / booking_id / operation_id.
+ */
+function withCorrelationContext<T>(ctx: CorrelationContext, fn: () => Promise<T>): Promise<T> {
+  return runWithCorrelationContext(
+    {
+      correlationId: ctx.correlation_id,
+      bookingId: ctx.booking_id,
+      operationId: ctx.operation_id,
+    },
+    fn,
+  );
 }
 
 export function getReconciliationBackoffMs(attempt: number): number {
@@ -1019,14 +1090,29 @@ async function notifyEscrowOutcome(
  * ceiling is reached the booking is handed to manual review instead of being
  * retried forever.
  */
-async function scheduleNextAttempt(bookingId: string, attempt: number): Promise<void> {
+async function scheduleNextAttempt(
+  bookingId: string,
+  attempt: number,
+  ctx?: CorrelationContext,
+): Promise<void> {
   if (attempt >= MAX_RECONCILE_ATTEMPTS) return;
   const nextRetryAt = new Date(Date.now() + getReconciliationBackoffMs(attempt)).toISOString();
   const { error } = await supabase
     .from('bookings')
-    .update({ next_reconcile_at: nextRetryAt })
+    .update({
+      next_reconcile_at: nextRetryAt,
+      // Persist the correlation identifiers alongside the deferred work so a
+      // worker restart resumes the same operation key.
+      ...(ctx ? { correlation_id: ctx.correlation_id, operation_id: ctx.operation_id } : {}),
+    })
     .eq('id', bookingId);
   if (error) throw new Error(`Failed to schedule next reconciliation attempt: ${error.message}`);
+  if (ctx) {
+    logWithCorrelation(ctx, 'info', 'Reconciliation retry scheduled', {
+      attempt,
+      next_retry_at: nextRetryAt,
+    });
+  }
 }
 
 // ─── Core reconcile function ──────────────────────────────────────────────────
@@ -1119,6 +1205,8 @@ async function reconcilePendingEscrow(
       reconcile_attempts: currentAttempt,
       last_reconcile_at: new Date().toISOString(),
       next_reconcile_at: null,
+      correlation_id: ctx.correlation_id,
+      operation_id: ctx.operation_id,
     })
     .eq('id', booking.id);
   if (attemptUpdateError) {
@@ -1129,7 +1217,15 @@ async function reconcilePendingEscrow(
 
   try {
     const server = getSorobanServer();
-    const txStatus = await getTransactionStatus(server, booking.escrow_hash);
+    // Provider request carries the correlation identifiers where supported so
+    // RPC-side traces can be joined with backend/worker logs.
+    const txStatus = await withCorrelationContext(ctx, () =>
+      getTransactionStatus(server, booking.escrow_hash as string, {
+        correlationId: ctx.correlation_id,
+        operationId: ctx.operation_id,
+        bookingId: ctx.booking_id,
+      }),
+    );
 
     if (txStatus.status === 'not_found') {
       throw new Error(`Soroban status lookup failed: ${txStatus.error ?? 'unknown RPC error'}`);
@@ -1388,7 +1484,7 @@ async function reconcilePendingEscrow(
     }
 
     observeSyncDuration(startedAt);
-    await scheduleNextAttempt(booking.id, currentAttempt);
+    await scheduleNextAttempt(booking.id, currentAttempt, ctx);
   }
 }
 
@@ -1406,7 +1502,13 @@ async function verifyProviderState(
 ): Promise<'success' | 'failed' | 'unknown'> {
   try {
     const server = getSorobanServer();
-    const txStatus = await getTransactionStatus(server, txHash);
+    const txStatus = await withCorrelationContext(ctx, () =>
+      getTransactionStatus(server, txHash, {
+        correlationId: ctx.correlation_id,
+        operationId: ctx.operation_id,
+        bookingId: ctx.booking_id,
+      }),
+    );
     if (txStatus.status === 'success') return 'success';
     if (txStatus.status === 'failed') return 'failed';
     return 'unknown';
@@ -1498,7 +1600,9 @@ async function routeToManualReview(
     .eq('id', bookingId);
   if (bookingError) throw new Error(`Failed to route booking to manual review: ${bookingError.message}`);
 
-  // Ensure the booking is visible in the operator review queue.
+  // Ensure the booking is visible in the operator review queue. Persist the
+  // correlation identifiers on the queue record so the operator can trace the
+  // outcome back to the originating request and worker attempts.
   await supabase.from('reconciliation_review_queue').insert({
     id: randomUUID(),
     provider_event_id: txHash,
@@ -1509,6 +1613,7 @@ async function routeToManualReview(
     status: 'open',
     network: STELLAR_NETWORK,
     created_at: new Date().toISOString(),
+    ...(ctx ? { correlation_id: ctx.correlation_id, operation_id: ctx.operation_id } : {}),
   });
 
   await writeBlockchainLog({
@@ -1566,19 +1671,28 @@ export async function reconcileAllPendingEscrows(): Promise<ServiceResponse<{ re
     let failed = 0;
 
     for (const booking of bookings || []) {
+      const bookingRow = booking as BookingDBRow & {
+        escrow_hash?: string;
+        reconcile_attempts?: number;
+        correlation_id?: string | null;
+        operation_id?: string | null;
+      };
+      // Restore the persisted correlation context before running the retry so
+      // every log line and provider call for this booking shares one key.
+      const ctx = restoreCorrelationContext({
+        correlation_id: bookingRow.correlation_id,
+        operation_id: bookingRow.operation_id,
+        booking_id: bookingRow.id,
+        escrow_hash: bookingRow.escrow_hash,
+      });
       try {
-        await reconcilePendingEscrow(
-          booking as BookingDBRow & {
-            escrow_hash?: string;
-            reconcile_attempts?: number;
-            correlation_id?: string | null;
-            operation_id?: string | null;
-          },
-        );
+        await withCorrelationContext(ctx, () => reconcilePendingEscrow(bookingRow));
         reconciled++;
       } catch (err) {
         failed++;
-        console.error(`[reconcile] Failed to reconcile booking ${booking.id}:`, err);
+        logWithCorrelation(ctx, 'error', 'Failed to reconcile booking', {
+          error: (err as Error).message,
+        });
       }
     }
 
@@ -1590,17 +1704,21 @@ export async function reconcileAllPendingEscrows(): Promise<ServiceResponse<{ re
     if (quarantineError) return { success: false, error: quarantineError.message };
 
     for (const booking of quarantinedBookings ?? []) {
+      const ctx = restoreCorrelationContext({
+        correlation_id: booking.correlation_id,
+        operation_id: booking.operation_id,
+        booking_id: booking.id,
+        escrow_hash: booking.escrow_hash,
+      });
       try {
-        const ctx = restoreCorrelationContext({
-          correlation_id: booking.correlation_id,
-          operation_id: booking.operation_id,
-          booking_id: booking.id,
-          escrow_hash: booking.escrow_hash,
-        });
-        await notifyEscrowFailure(booking.id, booking.reconcile_attempts ?? 0, ctx);
+        await withCorrelationContext(ctx, () =>
+          notifyEscrowFailure(booking.id, booking.reconcile_attempts ?? 0, ctx),
+        );
       } catch (err) {
         failed++;
-        console.error(`[reconcile] Failed to enqueue review notification for ${booking.id}:`, err);
+        logWithCorrelation(ctx, 'error', 'Failed to enqueue review notification', {
+          error: (err as Error).message,
+        });
       }
     }
 

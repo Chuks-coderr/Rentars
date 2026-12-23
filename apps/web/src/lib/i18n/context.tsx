@@ -13,6 +13,9 @@ import { DEFAULT_LOCALE, LOCALE_COOKIE, isValidLocale, type Locale } from './con
 import { getMessages } from './messages';
 import type { TranslationSchema } from './locales/en';
 import en from './locales/en';
+import es from './locales/es';
+import fr from './locales/fr';
+import pt from './locales/pt';
 
 /** BCP 47 tags used for Intl date/number/currency formatting per supported locale. */
 export const INTL_LOCALE_TAGS: Record<Locale, string> = {
@@ -90,6 +93,101 @@ function createFormatters(locale: Locale): I18nFormatters {
 
 const defaultFormatters = createFormatters(DEFAULT_LOCALE);
 
+/**
+ * Locale bundles that are statically known at build time. Used for parity
+ * validation and as a synchronous fallback when a dynamic import fails.
+ */
+const STATIC_BUNDLES: Record<Locale, TranslationSchema> = {
+  en,
+  es,
+  fr,
+  pt,
+};
+
+const PLACEHOLDER_PATTERN = /\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g;
+
+function collectPlaceholders(value: string): string[] {
+  const names = new Set<string>();
+  let match: RegExpExecArray | null;
+  PLACEHOLDER_PATTERN.lastIndex = 0;
+  while ((match = PLACEHOLDER_PATTERN.exec(value)) !== null) {
+    names.add(match[1]);
+  }
+  return Array.from(names).sort();
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Recursively merge a localized bundle over the English reference bundle.
+ * - Missing keys fall back to English so a raw key is never rendered.
+ * - Empty/non-string values fall back to English.
+ * - Strings whose interpolation placeholders differ from English are rejected
+ *   in favour of the English string, keeping interpolation consistent.
+ */
+function mergeWithFallback(
+  reference: unknown,
+  candidate: unknown,
+  path: string,
+  issues: string[],
+): unknown {
+  if (typeof reference === 'string') {
+    if (typeof candidate !== 'string' || candidate.trim() === '') {
+      issues.push(`${path}: missing or empty translation`);
+      return reference;
+    }
+    const refPlaceholders = collectPlaceholders(reference);
+    const candidatePlaceholders = collectPlaceholders(candidate);
+    if (
+      refPlaceholders.length !== candidatePlaceholders.length ||
+      refPlaceholders.some((name, index) => name !== candidatePlaceholders[index])
+    ) {
+      issues.push(`${path}: interpolation placeholders do not match English`);
+      return reference;
+    }
+    return candidate;
+  }
+
+  if (isPlainObject(reference)) {
+    const candidateObject = isPlainObject(candidate) ? candidate : {};
+    if (!isPlainObject(candidate)) {
+      issues.push(`${path}: expected an object`);
+    }
+    const result: Record<string, unknown> = {};
+    for (const key of Object.keys(reference)) {
+      result[key] = mergeWithFallback(
+        reference[key],
+        candidateObject[key],
+        path ? `${path}.${key}` : key,
+        issues,
+      );
+    }
+    return result;
+  }
+
+  return reference;
+}
+
+/**
+ * Validate a locale bundle against the English schema and return a safe bundle
+ * that never exposes raw keys or untranslated placeholders.
+ */
+export function normalizeMessages(
+  locale: Locale,
+  candidate: unknown,
+): { messages: TranslationSchema; issues: string[] } {
+  const issues: string[] = [];
+  if (locale === DEFAULT_LOCALE) {
+    return { messages: en, issues };
+  }
+  const messages = mergeWithFallback(en, candidate, '', issues) as TranslationSchema;
+  return { messages, issues };
+}
+
+const defaultFormatters = createFormatters(DEFAULT_LOCALE);
+
 const I18nContext = createContext<I18nContextValue>({
   locale: DEFAULT_LOCALE,
   messages: en,
@@ -129,14 +227,34 @@ interface I18nProviderProps {
 
 export function I18nProvider({ children, initialLocale }: I18nProviderProps) {
   const [locale, setLocaleState] = useState<Locale>(initialLocale ?? DEFAULT_LOCALE);
-  const [messages, setMessages] = useState<TranslationSchema>(en);
+  const [messages, setMessages] = useState<TranslationSchema>(() =>
+    normalizeMessages(initialLocale ?? DEFAULT_LOCALE, STATIC_BUNDLES[initialLocale ?? DEFAULT_LOCALE])
+      .messages,
+  );
+
+  const loadMessages = useCallback((next: Locale) => {
+    const fallback = normalizeMessages(next, STATIC_BUNDLES[next]).messages;
+    getMessages(next)
+      .then((loaded) => {
+        const { messages: normalized, issues } = normalizeMessages(next, loaded);
+        if (issues.length > 0 && process.env.NODE_ENV !== 'production') {
+          // eslint-disable-next-line no-console
+          console.warn(`[i18n] Locale "${next}" has incomplete translations:`, issues);
+        }
+        setMessages(normalized);
+      })
+      .catch(() => {
+        // Dynamic import failed — use the statically bundled, validated messages.
+        setMessages(fallback);
+      });
+  }, []);
 
   // On mount: resolve locale priority: cookie > browser > default
   // Only run browser/cookie detection if no initialLocale was explicitly provided
   useEffect(() => {
     if (initialLocale) {
       // initialLocale was server-provided; just ensure the messages are loaded
-      getMessages(initialLocale).then(setMessages);
+      loadMessages(initialLocale);
       return;
     }
     const cookie = readLocaleCookie();
@@ -144,15 +262,18 @@ export function I18nProvider({ children, initialLocale }: I18nProviderProps) {
     if (resolved !== locale) {
       setLocaleState(resolved);
     }
-    getMessages(resolved).then(setMessages);
+    loadMessages(resolved);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const setLocale = useCallback((next: Locale) => {
-    setLocaleState(next);
-    writeLocaleCookie(next);
-    getMessages(next).then(setMessages);
-  }, []);
+  const setLocale = useCallback(
+    (next: Locale) => {
+      setLocaleState(next);
+      writeLocaleCookie(next);
+      loadMessages(next);
+    },
+    [loadMessages],
+  );
 
   const formatters = useMemo(() => createFormatters(locale), [locale]);
 

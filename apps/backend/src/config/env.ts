@@ -419,6 +419,52 @@ const envSchema = z.object({
       return n;
     }),
 
+  // Maximum width or height (in pixels) of an accepted image.  Images with a
+  // larger dimension are rejected before any normalization or storage.
+  MAX_IMAGE_DIMENSION: z
+    .string()
+    .default('4096')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('MAX_IMAGE_DIMENSION must be a positive integer');
+      return n;
+    }),
+
+  // Maximum total pixel count (width × height) of an accepted image.  Guards
+  // against decompression bombs that stay within MAX_IMAGE_DIMENSION on each
+  // axis but still allocate an excessive decoded bitmap.
+  MAX_IMAGE_PIXELS: z
+    .string()
+    .default('16777216') // 4096 × 4096
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('MAX_IMAGE_PIXELS must be a positive integer');
+      return n;
+    }),
+
+  // Maximum number of files accepted in a single upload request.  Applied by
+  // the upload middleware in both local and production deployments.
+  MAX_IMAGE_FILES: z
+    .string()
+    .default('15')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isInteger(n) || n < 1) throw new Error('MAX_IMAGE_FILES must be a positive integer');
+      return n;
+    }),
+
+  // Maximum allowed ratio of decoded pixel data to compressed input size.
+  // A highly compressed image whose decoded size exceeds this multiple of the
+  // uploaded bytes is treated as a decompression bomb and rejected.
+  MAX_IMAGE_DECOMPRESSION_RATIO: z
+    .string()
+    .default('100')
+    .transform((v) => {
+      const n = Number(v);
+      if (!Number.isFinite(n) || n <= 0) throw new Error('MAX_IMAGE_DECOMPRESSION_RATIO must be a positive number');
+      return n;
+    }),
+
   // ── Observability ─────────────────────────────────────────────────────────
   // Minimum log level: debug | info | warn | error  (default: info)
   LOG_LEVEL: z
@@ -706,6 +752,27 @@ const envSchema = z.object({
       code: z.ZodIssueCode.custom,
       path: ['RECONCILIATION_RETRY_MAX_DELAY_MS'],
       message: 'RECONCILIATION_RETRY_MAX_DELAY_MS must be >= RECONCILIATION_RETRY_BASE_DELAY_MS',
+    });
+  }
+
+  // ── Upload policy consistency ────────────────────────────────────────────
+  // The pixel budget must be reachable within the per-axis dimension limit;
+  // otherwise a valid square image at the maximum dimension would always be
+  // rejected.  Also ensure the per-request file cap does not exceed the
+  // per-property image cap.
+  if (value.MAX_IMAGE_PIXELS < value.MAX_IMAGE_DIMENSION) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['MAX_IMAGE_PIXELS'],
+      message: 'MAX_IMAGE_PIXELS must be >= MAX_IMAGE_DIMENSION',
+    });
+  }
+
+  if (value.MAX_IMAGE_FILES > value.MAX_IMAGES_PER_PROPERTY) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['MAX_IMAGE_FILES'],
+      message: 'MAX_IMAGE_FILES must be <= MAX_IMAGES_PER_PROPERTY',
     });
   }
 

@@ -9,7 +9,7 @@ import {
   validateModerationInput,
   validateReorderIds,
 } from './imageModeration.js';
-import { ImageValidationError } from './imageValidation.js';
+import { ImageValidationError, validateAndNormalizeImage } from './imageValidation.js';
 import type { ServiceResponse } from './index.js';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -69,10 +69,11 @@ async function assertOwner(propertyId: string, ownerId: string): Promise<Service
 /**
  * Upload a new image for a property and store its record.
  *
- * The file is written to storage first, then the record is inserted. If the insert
- * fails the storage objects are removed, so a failed request never leaves an
- * unreferenced file behind. The record starts as `pending` and is not public until a
- * moderator approves it.
+ * The incoming buffer is validated and normalized (format detection, dimension and
+ * decompression limits, metadata stripping) before anything is written to storage.
+ * Only the normalized bytes are uploaded. If the record insert fails the storage
+ * objects are removed, so a failed request never leaves an unreferenced file behind.
+ * The record starts as `pending` and is not public until a moderator approves it.
  *
  * @param propertyId - UUID of the property
  * @param ownerId - UUID of the requesting user (must be property owner)
@@ -117,12 +118,23 @@ export async function addPropertyImage(
     };
   }
 
-  // Upload main image and thumbnail variant to storage. Content that is not a
-  // valid image is rejected here, before anything reaches storage.
+  // Validate and normalize the incoming buffer before any storage write. This detects
+  // the real format from magic bytes, enforces dimension/decompression limits, rejects
+  // unsupported or animated content, and strips metadata. Invalid content never reaches
+  // durable storage.
+  let normalized: Express.Multer.File;
+  try {
+    normalized = await validateAndNormalizeImage(file);
+  } catch (err) {
+    if (err instanceof ImageValidationError) return { success: false, error: err.message };
+    throw err;
+  }
+
+  // Upload only the normalized main image and thumbnail variant to storage.
   let url: string;
   let thumbnailUrl: string;
   try {
-    ({ url, thumbnailUrl } = await uploadImage(propertyId, file));
+    ({ url, thumbnailUrl } = await uploadImage(propertyId, normalized));
   } catch (err) {
     if (err instanceof ImageValidationError) return { success: false, error: err.message };
     throw err;
